@@ -21,7 +21,8 @@ This directory contains the Ascend Atlas 310P3 (`AscendDeviceType._310P`) runtim
 
 ```bash
 source /usr/local/Ascend/cann-9.3.0-beta.2/set_env.sh
-export ASCEND_CUSTOM_OPP_PATH="/root/llm/build-ascend310p-native/artifacts/opp/vendors/custom_transformer:${ASCEND_CUSTOM_OPP_PATH:-}"
+export LD_LIBRARY_PATH="/root/llm/src/vllm-ascend/vllm_ascend:${LD_LIBRARY_PATH:-}"
+export ASCEND_CUSTOM_OPP_PATH="/root/llm/build-ascend310p-native/artifacts/opp/vendors/custom_transformer:/root/llm/src/vllm-ascend/vllm_ascend/_cann_ops_custom/vendors/custom_transformer:${ASCEND_CUSTOM_OPP_PATH:-}"
 export PYTHONPATH="$(pwd)/tools/qwen4_310p:${PYTHONPATH:-}"
 export QWEN4_310P_W4A8_PATCH=1
 export OMP_NUM_THREADS=4
@@ -35,7 +36,8 @@ python tools/qwen4_310p/smoke_vllm_offline.py
 
 - **Verified (Full 40-layer Single Atlas 310P3)**:
   - Exact layer-by-layer parity against `scripts/run_qwen4_w4a8_310p_eager.py` across GDN, PLE, QSA, HC, and `W4SparseMoE` (`cos = 0.99977 – 1.00000` on both Prefill and Decode; identical greedy tokens).
-  - Clean 40-layer generation in `vllm==0.34.0` (`23.97 GiB` weights, `25.91 GiB` allocated after warmup, `38,684` KV cache tokens, `~1.67 tok/s` eager single-card).
+  - Compiled & enabled all 5 native 310P AscendC GDN ops (`npu_causal_conv1d_310`, `npu_recurrent_gated_delta_rule_310`, `chunk_gated_delta_rule_fwd_h_vllm`, `chunk_fwd_o_vllm`, `chunk_gated_delta_rule_compute_wy`) with strided-pool contiguous slice wrapping + zero-sync/zero-copy GQA QSA.
+  - Throughput: **`2.80 tok/s`** steady-state single-card (`+68%` over `1.67 tok/s` pure-PyTorch fallback; `23.97 GiB` weights, `25.91 GiB` allocated after warmup, `38,684` KV cache tokens).
 - **TODO**:
-  1. Compile native 310P C++ GDN kernels (`npu_causal_conv1d_310`, `npu_recurrent_gated_delta_rule_310`) to replace pure-PyTorch decode fallbacks.
-  2. Enable `vllm serve` OpenAI API & dual-card TP2/EP2 serving.
+  1. Enable `vllm serve` OpenAI API & dual-card TP2/EP2 serving (expected ~4.5–5.5 tok/s on 2× 310P3).
+  2. Explore ACLGraph / NPUGraph capture for decode to further reduce eager launch overhead.

@@ -415,25 +415,29 @@ def _patch_qsa_fp16_310p() -> None:
         if source_row_map is not None:
             rows = rows.index_select(0, source_row_map.to(torch.long))
         flat_slots = slot_mapping.reshape(-1).to(torch.long)
-        valid = flat_slots >= 0
-        if not bool(valid.any()):
+        n = flat_slots.shape[0]
+        if n == 0:
             return
-        v_slots = flat_slots[valid]
-        v_rows = rows[valid].to(cache.dtype)
-        # cache is [num_blocks, block_size, num_kv_heads, head_dim] (strided page-major K/V!)
-        # or HND [num_blocks, num_kv_heads, block_size, head_dim].
-        # NEVER call cache.reshape(-1, ...) because page-major K/V views are non-contiguous
-        # and reshape() would return a temporary copy, silently discarding all KV writes!
+        # Zero-sync in-place scatter into strided page-major K/V cache:
+        # clamp invalid (<0) slots to 0 and preserve existing row via torch.where.
+        # NEVER call cache.reshape(-1, ...) on strided views (returns a temp copy!).
+        valid = flat_slots >= 0
+        safe_slots = flat_slots.clamp(min=0)
+        v_rows = rows[:n].to(cache.dtype)
         if is_hnd and cache.ndim == 4:
             bs = cache.shape[2]
-            blk = v_slots // bs
-            off = v_slots % bs
-            cache[blk, :, off, :] = v_rows
+            blk = safe_slots // bs
+            off = safe_slots % bs
+            old = cache[blk, :, off, :]
+            mask = valid.view(n, 1, 1)
+            cache[blk, :, off, :] = torch.where(mask, v_rows.reshape(old.shape), old)
         else:
             bs = cache.shape[1]
-            blk = v_slots // bs
-            off = v_slots % bs
-            cache[blk, off] = v_rows.reshape(v_slots.shape[0], *cache.shape[2:])
+            blk = safe_slots // bs
+            off = safe_slots % bs
+            old = cache[blk, off]
+            mask = valid.view(n, *([1] * (old.ndim - 1)))
+            cache[blk, off] = torch.where(mask, v_rows.reshape(old.shape), old)
 
     ascend_qsa._store_qsa_cache_rows = _store_qsa_cache_rows_310p
 
@@ -488,46 +492,74 @@ def _patch_qsa_fp16_310p() -> None:
         gqa_group = num_heads // num_kv_heads
         scale = self.scale
 
-        t2r = token_to_req[:num_tokens].to("cpu").tolist()
-        lpos = logical_positions[:num_tokens].to("cpu").tolist()
-        s_lens = seq_lens.to("cpu").tolist()
-        bt = attn_metadata.block_table.to("cpu")
+        # Cache host metadata on attn_metadata so all 10 QSA layers share one D2H copy per step.
+        cache_key = (num_tokens, seq_lens.shape[0])
+        cached = getattr(attn_metadata, "_qsa_310p_host_cache", None)
+        if cached is not None and cached[0] == cache_key:
+            req_tokens, lpos, s_lens, bt = cached[1]
+        else:
+            t2r = token_to_req[:num_tokens].to("cpu").tolist()
+            lpos = logical_positions[:num_tokens].to("cpu").tolist()
+            s_lens = seq_lens.to("cpu").tolist()
+            bt = attn_metadata.block_table.to("cpu")
+            req_tokens = {}
+            for t, r in enumerate(t2r):
+                if r >= 0:
+                    req_tokens.setdefault(int(r), []).append(t)
+            try:
+                attn_metadata._qsa_310p_host_cache = (cache_key, (req_tokens, lpos, s_lens, bt))
+            except Exception:
+                pass
 
-        req_tokens: dict[int, list[int]] = {}
-        for t, r in enumerate(t2r):
-            if r >= 0:
-                req_tokens.setdefault(int(r), []).append(t)
-
-        q_all = query[:num_tokens].reshape(num_tokens, num_heads, head_dim)
+        q_all = query[:num_tokens].reshape(num_tokens, num_kv_heads, gqa_group, head_dim)
         out_all = output[:num_tokens].view(num_tokens, num_heads, head_dim)
 
         for r, tok_list in req_tokens.items():
             kv_len = int(s_lens[r])
-            t_idx = torch.tensor(tok_list, dtype=torch.long, device=query.device)
+            q_len = len(tok_list)
+            contiguous_span = (tok_list[-1] - tok_list[0] + 1 == q_len)
             if kv_len <= 0:
-                out_all.index_fill_(0, t_idx, 0.0)
+                if contiguous_span:
+                    out_all[tok_list[0] : tok_list[-1] + 1].zero_()
+                else:
+                    t_idx = torch.tensor(tok_list, dtype=torch.long, device=query.device)
+                    out_all.index_fill_(0, t_idx, 0.0)
                 continue
             n_blks = (kv_len + block_size - 1) // block_size
-            blk_ids = bt[r, :n_blks].to(device=key_cache.device, dtype=torch.long)
-            k_seq = key_cache.index_select(0, blk_ids).reshape(n_blks * block_size, num_kv_heads, head_dim)[:kv_len]
-            v_seq = value_cache.index_select(0, blk_ids).reshape(n_blks * block_size, num_kv_heads, head_dim)[:kv_len]
-            if gqa_group > 1:
-                k_seq = k_seq.repeat_interleave(gqa_group, dim=1)
-                v_seq = v_seq.repeat_interleave(gqa_group, dim=1)
+            if n_blks == 1:
+                blk_id = int(bt[r, 0].item())
+                k_seq = key_cache[blk_id, :kv_len]
+                v_seq = value_cache[blk_id, :kv_len]
+            else:
+                blk_ids = bt[r, :n_blks].to(device=key_cache.device, dtype=torch.long)
+                k_seq = key_cache.index_select(0, blk_ids).reshape(n_blks * block_size, num_kv_heads, head_dim)[:kv_len]
+                v_seq = value_cache.index_select(0, blk_ids).reshape(n_blks * block_size, num_kv_heads, head_dim)[:kv_len]
 
-            q_r = q_all.index_select(0, t_idx).transpose(0, 1).float()  # [H, q_len, D]
-            k_r = k_seq.transpose(0, 1).float()
+            # Zero-copy GQA: fold (gqa_group, q_len) into batch dim of [num_kv_heads, G*q_len, D]
+            if contiguous_span:
+                q_slice = q_all[tok_list[0] : tok_list[-1] + 1]
+            else:
+                t_idx = torch.tensor(tok_list, dtype=torch.long, device=query.device)
+                q_slice = q_all.index_select(0, t_idx)
+            q_r = q_slice.permute(1, 2, 0, 3).reshape(num_kv_heads, gqa_group * q_len, head_dim).float()
+            k_r = k_seq.transpose(0, 1).float()  # [num_kv_heads, kv_len, head_dim]
             v_r = v_seq.transpose(0, 1).float()
 
-            scores = torch.bmm(q_r, k_r.transpose(1, 2)) * scale  # [H, q_len, kv_len]
-            q_pos = torch.tensor([lpos[t] for t in tok_list], dtype=torch.long, device=scores.device).unsqueeze(1)
-            k_pos = torch.arange(kv_len, dtype=torch.long, device=scores.device).unsqueeze(0)
-            mask = k_pos > q_pos
-            if bool(mask.any()):
-                scores = scores.masked_fill(mask.unsqueeze(0), float("-inf"))
+            scores = torch.bmm(q_r, k_r.transpose(1, 2)) * scale  # [num_kv_heads, G*q_len, kv_len]
+            # Fast decode path: single query token at the tail sees all kv_len keys (no causal mask needed).
+            if not (q_len == 1 and lpos[tok_list[0]] >= kv_len - 1):
+                q_pos = torch.tensor([lpos[t] for t in tok_list], dtype=torch.long, device=scores.device).unsqueeze(1)
+                k_pos = torch.arange(kv_len, dtype=torch.long, device=scores.device).unsqueeze(0)
+                mask = (k_pos > q_pos).view(1, 1, q_len, kv_len)
+                scores = scores.view(num_kv_heads, gqa_group, q_len, kv_len).masked_fill(mask, float("-inf"))
+                scores = scores.view(num_kv_heads, gqa_group * q_len, kv_len)
             attn_w = F.softmax(scores, dim=-1)
-            ctx = torch.bmm(attn_w, v_r)  # [H, q_len, head_dim]
-            out_all.index_copy_(0, t_idx, ctx.transpose(0, 1).to(output.dtype))
+            ctx = torch.bmm(attn_w, v_r)  # [num_kv_heads, G*q_len, head_dim]
+            ctx_out = ctx.view(num_kv_heads, gqa_group, q_len, head_dim).permute(2, 0, 1, 3).reshape(q_len, num_heads, head_dim).to(output.dtype)
+            if contiguous_span:
+                out_all[tok_list[0] : tok_list[-1] + 1].copy_(ctx_out)
+            else:
+                out_all.index_copy_(0, t_idx, ctx_out)
 
         return output
 
@@ -1101,6 +1133,10 @@ def _patch_gdn_310p() -> None:
     from vllm_ascend.utils import get_ascend_device_type, AscendDeviceType
     if get_ascend_device_type() != AscendDeviceType._310P:
         return
+    try:
+        import vllm_ascend.vllm_ascend_C  # noqa: F401
+    except Exception:
+        pass
     import torch.nn.functional as F
     from vllm_ascend._310p.ops.fla import fused_recurrent_gated_delta_rule as fla_rec
     from vllm_ascend._310p.ops.fla import gdn_310 as fla_gdn310
@@ -1185,6 +1221,61 @@ def _patch_gdn_310p() -> None:
             return out
 
         setattr(torch.ops._C_ascend, "npu_causal_conv1d_310", _npu_causal_conv1d_310_py)
+    else:
+        # Native AscendC npu_causal_conv1d_310 assumes contiguous stride(0) == (K-1)*C,
+        # whereas Qwen4's unified 6-group hybrid cache pool has padded stride(0) (e.g. 1179648).
+        # Gather active request slots into a tiny contiguous buffer, run native AscendC, and scatter back.
+        orig_conv_310 = torch.ops._C_ascend.npu_causal_conv1d_310
+
+        def _npu_causal_conv1d_310_strided_safe(
+            x: torch.Tensor,
+            weight: torch.Tensor,
+            bias: torch.Tensor | None = None,
+            conv_states: torch.Tensor | None = None,
+            query_start_loc: torch.Tensor | None = None,
+            cache_indices: torch.Tensor | None = None,
+            initial_state_mode: torch.Tensor | None = None,
+            num_accepted_tokens: torch.Tensor | None = None,
+            activation_mode: int = 1,
+            pad_slot_id: int = -1,
+            run_mode: int = 0,
+        ) -> torch.Tensor:
+            if conv_states is None or conv_states.is_contiguous() or cache_indices is None:
+                return orig_conv_310(
+                    x, weight, bias=bias, conv_states=conv_states,
+                    query_start_loc=query_start_loc, cache_indices=cache_indices,
+                    initial_state_mode=initial_state_mode, num_accepted_tokens=num_accepted_tokens,
+                    activation_mode=activation_mode, pad_slot_id=pad_slot_id, run_mode=run_mode,
+                )
+            flat_idx = cache_indices.reshape(-1)
+            n = flat_idx.shape[0]
+            if n == 0:
+                return orig_conv_310(
+                    x, weight, bias=bias, conv_states=conv_states,
+                    query_start_loc=query_start_loc, cache_indices=cache_indices,
+                    initial_state_mode=initial_state_mode, num_accepted_tokens=num_accepted_tokens,
+                    activation_mode=activation_mode, pad_slot_id=pad_slot_id, run_mode=run_mode,
+                )
+            valid = (flat_idx != pad_slot_id) & (flat_idx >= 0)
+            safe_idx = torch.where(valid, flat_idx, torch.zeros_like(flat_idx)).to(torch.long)
+            sub_states = conv_states.index_select(0, safe_idx).contiguous()
+            local_idx = torch.where(
+                valid,
+                torch.arange(n, dtype=flat_idx.dtype, device=flat_idx.device),
+                torch.full_like(flat_idx, pad_slot_id),
+            ).reshape(cache_indices.shape)
+            out = orig_conv_310(
+                x, weight, bias=bias, conv_states=sub_states,
+                query_start_loc=query_start_loc, cache_indices=local_idx,
+                initial_state_mode=initial_state_mode, num_accepted_tokens=num_accepted_tokens,
+                activation_mode=activation_mode, pad_slot_id=pad_slot_id, run_mode=run_mode,
+            )
+            old_states = conv_states.index_select(0, safe_idx)
+            blended = torch.where(valid.view(n, 1, 1), sub_states, old_states)
+            conv_states.index_copy_(0, safe_idx, blended)
+            return out
+
+        setattr(torch.ops._C_ascend, "npu_causal_conv1d_310", _npu_causal_conv1d_310_strided_safe)
 
     if not hasattr(torch.ops._C_ascend, "npu_recurrent_gated_delta_rule_310"):
         def _npu_recurrent_gdn_310_py(
@@ -1216,6 +1307,60 @@ def _patch_gdn_310p() -> None:
 
         fla_gdn310.npu_recurrent_gated_delta_rule_310 = _npu_recurrent_gdn_310_py
         attn_gdn310.npu_recurrent_gated_delta_rule_310 = _npu_recurrent_gdn_310_py
+    else:
+        # Native AscendC npu_recurrent_gated_delta_rule_310 also assumes contiguous stride(0) == HV*V*K.
+        # Slice active request rows into a compact contiguous tensor for native AscendC execution.
+        orig_rec_310 = fla_gdn310.npu_recurrent_gated_delta_rule_310
+
+        def _npu_recurrent_gdn_310_strided_safe(
+            q: torch.Tensor,
+            k: torch.Tensor,
+            v: torch.Tensor,
+            g: torch.Tensor | None,
+            beta: torch.Tensor,
+            state: torch.Tensor,
+            cu_seqlens: torch.Tensor,
+            ssm_state_indices: torch.Tensor,
+            num_accepted_tokens: torch.Tensor | None = None,
+            use_qk_l2norm_in_kernel: bool = True,
+        ) -> torch.Tensor:
+            if state.is_contiguous():
+                return orig_rec_310(
+                    q=q, k=k, v=v, g=g, beta=beta, state=state,
+                    cu_seqlens=cu_seqlens, ssm_state_indices=ssm_state_indices,
+                    num_accepted_tokens=num_accepted_tokens,
+                    use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                )
+            flat_idx = ssm_state_indices.reshape(-1)
+            n = flat_idx.shape[0]
+            if n == 0:
+                return orig_rec_310(
+                    q=q, k=k, v=v, g=g, beta=beta, state=state,
+                    cu_seqlens=cu_seqlens, ssm_state_indices=ssm_state_indices,
+                    num_accepted_tokens=num_accepted_tokens,
+                    use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                )
+            valid = flat_idx >= 0
+            safe_idx = torch.where(valid, flat_idx, torch.zeros_like(flat_idx)).to(torch.long)
+            sub_state = state.index_select(0, safe_idx).contiguous()
+            local_idx = torch.where(
+                valid,
+                torch.arange(n, dtype=flat_idx.dtype, device=flat_idx.device),
+                torch.full_like(flat_idx, -1),
+            ).reshape(ssm_state_indices.shape)
+            out = orig_rec_310(
+                q=q, k=k, v=v, g=g, beta=beta, state=sub_state,
+                cu_seqlens=cu_seqlens, ssm_state_indices=local_idx,
+                num_accepted_tokens=num_accepted_tokens,
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            )
+            old_state = state.index_select(0, safe_idx)
+            blended = torch.where(valid.view(n, 1, 1, 1), sub_state, old_state)
+            state.index_copy_(0, safe_idx, blended)
+            return out
+
+        fla_gdn310.npu_recurrent_gated_delta_rule_310 = _npu_recurrent_gdn_310_strided_safe
+        attn_gdn310.npu_recurrent_gated_delta_rule_310 = _npu_recurrent_gdn_310_strided_safe
 
     if not hasattr(torch.ops._C_ascend, "chunk_gated_delta_rule_fwd_h_vllm"):
         from vllm_ascend._310p.ops.fla import chunk_gated_delta_rule as fla_chunk
