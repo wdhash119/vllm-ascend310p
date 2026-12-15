@@ -33,7 +33,9 @@ python tools/qwen4_310p/smoke_vllm_offline.py
 
 ## Current Status & Next Steps
 
-- **Verified**: End-to-end 40-layer `Qwen4-35B-A3B` W4A8 single-card (`npu:0`) inference in `vllm==0.34.0` (`23.97 GiB` weights, `25.91 GiB` allocated after warmup, `38,684` KV cache tokens).
+- **Verified (Full 40-layer Single Atlas 310P3)**:
+  - Exact layer-by-layer parity against `scripts/run_qwen4_w4a8_310p_eager.py` across GDN, PLE, QSA, HC, and `W4SparseMoE` (`cos = 0.99977 – 1.00000` on both Prefill and Decode; identical greedy tokens).
+  - Clean 40-layer generation in `vllm==0.34.0` (`23.97 GiB` weights, `25.91 GiB` allocated after warmup, `38,684` KV cache tokens, `~1.67 tok/s` eager single-card).
 - **TODO**:
-  1. Layer-by-layer numerical alignment against `scripts/run_qwen4_w4a8_310p_eager.py` to eliminate minor greedy repetition.
-  2. Compile native 310P C++ GDN kernels (`npu_causal_conv1d_310`, `npu_recurrent_gated_delta_rule_310`) and enable TP2/EP2 & `vllm serve`.
+  1. Compile native 310P C++ GDN kernels (`npu_causal_conv1d_310`, `npu_recurrent_gated_delta_rule_310`) to replace pure-PyTorch decode fallbacks.
+  2. Enable `vllm serve` OpenAI API & dual-card TP2/EP2 serving.

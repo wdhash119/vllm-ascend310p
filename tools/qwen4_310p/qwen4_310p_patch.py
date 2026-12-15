@@ -226,7 +226,10 @@ def _patch_qwen4_decoder_and_loader() -> None:
 
     def _get_layer_mlp(root_obj, idx: int):
         root = getattr(root_obj, "language_model", root_obj)
-        return root.model.layers[idx].mlp
+        layers = root.model.layers
+        if idx < 0 or idx >= len(layers):
+            return None
+        return layers[idx].mlp
 
     def _wrap_load_weights(cls):
         orig_load = cls.load_weights
@@ -243,8 +246,15 @@ def _patch_qwen4_decoder_and_loader() -> None:
             _, moe_cls = _load_w4_runtime()
             handled: set[str] = set()
 
+            root = getattr(self, "language_model", self)
+            num_layers = len(root.model.layers)
+
             def _remaining():
                 for name, tensor in weights:
+                    m_lay = re.match(r"^(?:model\.)?(?:language_model\.)?layers\.(\d+)\.", name)
+                    if m_lay and int(m_lay.group(1)) >= num_layers:
+                        handled.add(name)
+                        continue
                     m = _SIDE_CAR.fullmatch(name)
                     if m:
                         layer, expert, proj, kind = m.groups()
@@ -410,15 +420,20 @@ def _patch_qsa_fp16_310p() -> None:
             return
         v_slots = flat_slots[valid]
         v_rows = rows[valid].to(cache.dtype)
-        # cache is [num_blocks, block_size, num_kv_heads, head_dim] (or HND [num_blocks, num_kv_heads, block_size, head_dim])
+        # cache is [num_blocks, block_size, num_kv_heads, head_dim] (strided page-major K/V!)
+        # or HND [num_blocks, num_kv_heads, block_size, head_dim].
+        # NEVER call cache.reshape(-1, ...) because page-major K/V views are non-contiguous
+        # and reshape() would return a temporary copy, silently discarding all KV writes!
         if is_hnd and cache.ndim == 4:
             bs = cache.shape[2]
             blk = v_slots // bs
             off = v_slots % bs
             cache[blk, :, off, :] = v_rows
         else:
-            flat_cache = cache.reshape(-1, *cache.shape[2:])
-            flat_cache.index_copy_(0, v_slots, v_rows.reshape(v_slots.shape[0], *cache.shape[2:]))
+            bs = cache.shape[1]
+            blk = v_slots // bs
+            off = v_slots % bs
+            cache[blk, off] = v_rows.reshape(v_slots.shape[0], *cache.shape[2:])
 
     ascend_qsa._store_qsa_cache_rows = _store_qsa_cache_rows_310p
 
@@ -484,7 +499,7 @@ def _patch_qsa_fp16_310p() -> None:
                 req_tokens.setdefault(int(r), []).append(t)
 
         q_all = query[:num_tokens].reshape(num_tokens, num_heads, head_dim)
-        out_all = output[:num_tokens].reshape(num_tokens, num_heads, head_dim)
+        out_all = output[:num_tokens].view(num_tokens, num_heads, head_dim)
 
         for r, tok_list in req_tokens.items():
             kv_len = int(s_lens[r])
@@ -984,6 +999,33 @@ def _patch_sampler_310p() -> None:
             prepare_mrope_cos_sin_slices_from_runner(self, out["positions"])
         return out
     q4_ms.AscendQwen4ExpModelState.prepare_inputs = _prep_inputs_310p
+
+    # Read PLE ngram_context from 310P's CPU-owned num_computed_tokens_cpu & all_token_ids.cpu
+    # (on 310P MRv2, .gpu views are not UVA-synced after CPU-side decode token updates).
+    def _prepare_ngram_context_310p(self, input_batch, req_states):
+        num_reqs = input_batch.num_reqs
+        context = self.ngram_context
+        context.fill_(self.ngram_eos_token_id)
+        if num_reqs == 0:
+            return context
+        requests_cpu = input_batch.idx_mapping[:num_reqs].to("cpu", dtype=torch.long)
+        if hasattr(req_states, "num_computed_tokens_cpu"):
+            starts_cpu = req_states.num_computed_tokens_cpu.index_select(0, requests_cpu).to(torch.long)
+        else:
+            starts_cpu = req_states.num_computed_tokens.gpu.index_select(
+                0, input_batch.idx_mapping[:num_reqs].long()
+            ).to("cpu", dtype=torch.long)
+        offsets_cpu = self.ngram_context_offsets.to("cpu", dtype=torch.long)
+        indices = starts_cpu.unsqueeze(1) + offsets_cpu.unsqueeze(0)
+        token_ids_cpu = req_states.all_token_ids.cpu
+        valid = (indices >= 0) & (indices < token_ids_cpu.shape[1])
+        safe_idx = indices.clamp(0, token_ids_cpu.shape[1] - 1)
+        history = token_ids_cpu[requests_cpu.unsqueeze(1), safe_idx].to(torch.int64)
+        ctx_cpu = torch.where(valid, history, torch.full_like(history, self.ngram_eos_token_id))
+        context[:num_reqs].copy_(ctx_cpu.to(device=context.device, dtype=context.dtype))
+        return context
+
+    q4_ms.AscendQwen4ExpModelState._prepare_ngram_context = _prepare_ngram_context_310p
 
     # Replace Triton scatter in MambaHybridModelState.postprocess_state on 310P
     def _postprocess_state_310p(self, idx_mapping, num_sampled, num_computed_tokens=None):
