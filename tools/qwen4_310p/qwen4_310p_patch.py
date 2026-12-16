@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import math
 import os
 import re
 import sys
@@ -322,6 +323,31 @@ def _patch_qwen4_decoder_and_loader() -> None:
                         loaded.add(f"{dest_prefix}model.layers.{idx}.mlp.{pname}")
                     for bname, _ in moe.named_buffers():
                         loaded.add(f"{dest_prefix}model.layers.{idx}.mlp.{bname}")
+                    # Cast 2D FP16 W4SparseMoE dense weights (router + shared expert) to FRACTAL_NZ on 310P.
+                    for attr in ("gate", "shared_gate_up", "shared_down"):
+                        p = getattr(moe, attr, None)
+                        if (
+                            p is not None
+                            and p.device.type == "npu"
+                            and p.dtype == torch.float16
+                            and p.ndim == 2
+                            and p.shape[0] % 16 == 0
+                            and p.shape[1] % 16 == 0
+                        ):
+                            p.data = torch_npu.npu_format_cast(p.data.contiguous(), 29)
+
+            # Cast lm_head.weight to FRACTAL_NZ on 310P.
+            lm_head = getattr(root, "lm_head", None)
+            if lm_head is not None and hasattr(lm_head, "weight") and lm_head.weight is not None:
+                w = lm_head.weight
+                if (
+                    w.device.type == "npu"
+                    and w.dtype == torch.float16
+                    and w.ndim == 2
+                    and w.shape[0] % 16 == 0
+                    and w.shape[1] % 16 == 0
+                ):
+                    w.data = torch_npu.npu_format_cast(w.data.contiguous(), 29)
             return loaded
 
         cls.load_weights = _load_weights_w4
@@ -418,12 +444,28 @@ def _patch_qsa_fp16_310p() -> None:
         n = flat_slots.shape[0]
         if n == 0:
             return
-        # Zero-sync in-place scatter into strided page-major K/V cache:
-        # clamp invalid (<0) slots to 0 and preserve existing row via torch.where.
-        # NEVER call cache.reshape(-1, ...) on strided views (returns a temp copy!).
+        v_rows = rows[:n].to(cache.dtype)
+        # Fast zero-sync O(n) in-place scatter via torch_npu.npu_scatter_nd_update_ on contiguous backing view.
+        # Avoids full-pool contiguous copy from strided index_put_/index_copy_ and skips negative (<0) indices natively.
+        if not is_hnd and cache.ndim >= 2 and cache.shape[0] > 0 and cache.shape[1] > 0:
+            n_blk, bs = cache.shape[0], cache.shape[1]
+            s0, s1 = cache.stride(0), cache.stride(1)
+            row_elems = math.prod(cache.shape[2:]) if cache.ndim > 2 else 1
+            if s1 == row_elems and s0 % s1 == 0 and cache[0, 0].is_contiguous():
+                rpb = s0 // s1
+                total_rows = (n_blk - 1) * rpb + bs
+                backing_2d = torch.as_strided(
+                    cache, (total_rows, row_elems), (row_elems, 1), storage_offset=cache.storage_offset()
+                )
+                flat_idx = torch.where(
+                    flat_slots >= 0,
+                    (flat_slots // bs) * rpb + (flat_slots % bs),
+                    -1,
+                ).to(torch.int32).unsqueeze(1)
+                torch_npu.npu_scatter_nd_update_(backing_2d, flat_idx, v_rows.reshape(n, row_elems).contiguous())
+                return
         valid = flat_slots >= 0
         safe_slots = flat_slots.clamp(min=0)
-        v_rows = rows[:n].to(cache.dtype)
         if is_hnd and cache.ndim == 4:
             bs = cache.shape[2]
             blk = safe_slots // bs
@@ -491,6 +533,36 @@ def _patch_qsa_fp16_310p() -> None:
         num_heads = self.num_heads
         gqa_group = num_heads // num_kv_heads
         scale = self.scale
+
+        # Pure-device fixed-shape masked paged GQA for graph capture & pure 1-tok/req decode (ZERO D2H syncs!)
+        is_capturing = torch.npu.is_current_stream_capturing()
+        req_plan = getattr(attn_metadata, "qsa_request_plan", None)
+        max_q_len = getattr(attn_metadata, "max_query_len", 1)
+        if is_capturing or (req_plan is None and max_q_len == 1 and num_tokens == seq_lens.shape[0]):
+            B = num_tokens
+            bt = attn_metadata.block_table[:B]
+            MB = bt.shape[1]
+            MKV = MB * block_size
+            num_kv_blocks = key_cache.shape[0]
+            flat_blks = bt.clamp(0, num_kv_blocks - 1).to(torch.long).reshape(-1)
+            k_seq = _strided_gather_rows_310p(key_cache, flat_blks).reshape(B, MKV, num_kv_heads, head_dim)
+            v_seq = _strided_gather_rows_310p(value_cache, flat_blks).reshape(B, MKV, num_kv_heads, head_dim)
+            q_r = query[:B].reshape(B * num_kv_heads, gqa_group, head_dim)
+            k_r = k_seq.transpose(1, 2).reshape(B * num_kv_heads, MKV, head_dim)
+            v_r = v_seq.transpose(1, 2).reshape(B * num_kv_heads, MKV, head_dim)
+            scores = torch.bmm(q_r, k_r.transpose(1, 2)).float() * scale
+            sl = seq_lens[:B]
+            valid_req = (sl > 0) & (logical_positions[:B] >= 0)
+            safe_sl = sl.clamp(min=1).view(B, 1, 1, 1)
+            k_pos = torch.arange(MKV, dtype=sl.dtype, device=sl.device).view(1, 1, 1, MKV)
+            mask = (k_pos >= safe_sl).expand(B, num_kv_heads, gqa_group, MKV).reshape(B * num_kv_heads, gqa_group, MKV)
+            scores = scores.masked_fill(mask, float("-inf"))
+            attn_w = F.softmax(scores, dim=-1).to(query.dtype)
+            ctx = torch.bmm(attn_w, v_r)
+            ctx_out = ctx.reshape(B, num_heads, head_dim)
+            ctx_out = torch.where(valid_req.view(B, 1, 1), ctx_out, torch.zeros_like(ctx_out))
+            output[:B].copy_(ctx_out.to(output.dtype))
+            return output
 
         # Cache host metadata on attn_metadata so all 10 QSA layers share one D2H copy per step.
         cache_key = (num_tokens, seq_lens.shape[0])
@@ -570,21 +642,45 @@ def _patch_qsa_fp16_310p() -> None:
 
 
 def _patch_hc_310p() -> None:
-    """Disable aclnnTextGatedResidual & replace Triton HC ops with pure-PyTorch FP16/FP32 on 310P."""
+    """Disable aclnnTextGatedResidual & replace Triton HC ops with streamlined FP16/npu_rms_norm on 310P."""
+    import torch.nn.functional as F
     from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
     from vllm_ascend.models.qwen4_exp import hc_fused
     from vllm_ascend.utils import get_ascend_device_type, AscendDeviceType
 
+    import weakref as _weakref
+    _one_plus_w_cache: dict[tuple[int, int, int, torch.dtype, torch.device], tuple[_weakref.ref, torch.Tensor]] = {}
+    _unit_w_cache: dict[tuple[int, torch.dtype, torch.device], torch.Tensor] = {}
+
+    def _get_one_plus_w(weight: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        key = (id(weight), weight.data_ptr(), weight._version, dtype, weight.device)
+        hit = _one_plus_w_cache.get(key)
+        if hit is not None and hit[0]() is weight:
+            return hit[1]
+        if len(_one_plus_w_cache) > 2048:
+            _one_plus_w_cache.clear()
+        val = (1.0 + weight.float()).to(dtype).contiguous()
+        _one_plus_w_cache[key] = (_weakref.ref(weight), val)
+        return val
+
+    def _get_unit_w(group_dim: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+        key = (group_dim, dtype, device)
+        val = _unit_w_cache.get(key)
+        if val is None:
+            val = torch.ones((group_dim,), dtype=dtype, device=device)
+            _unit_w_cache[key] = val
+        return val
+
     def _grouped_gemma_rmsnorm_310p(x: torch.Tensor, weight: torch.Tensor, eps: float, num_groups: int) -> torch.Tensor:
         n, dim = x.shape
         group_dim = dim // num_groups
-        xf = x.float().reshape(n, num_groups, group_dim)
-        rms = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
-        if weight.numel() == dim:
-            w = weight.float().reshape(1, num_groups, group_dim)
-        else:
-            w = weight.float().reshape(1, 1, group_dim)
-        return ((xf * rms) * (1.0 + w)).reshape(n, dim).to(x.dtype)
+        one_plus_w = _get_one_plus_w(weight, torch.float32)
+        x_grp = x.float().reshape(n * num_groups, group_dim)
+        if weight.numel() == group_dim:
+            return torch_npu.npu_rms_norm(x_grp, one_plus_w.reshape(group_dim), eps)[0].reshape(n, dim).to(x.dtype)
+        unit_w = _get_unit_w(group_dim, torch.float32, x.device)
+        normed = torch_npu.npu_rms_norm(x_grp, unit_w, eps)[0].reshape(n, dim)
+        return (normed * one_plus_w.reshape(1, dim)).to(x.dtype)
 
     def _hc_silu_310p(x: torch.Tensor, hc_count: int) -> torch.Tensor:
         xf = x.float() / hc_count
@@ -593,9 +689,7 @@ def _patch_hc_310p() -> None:
     def _hc_gate_mix_310p(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Tensor:
         n, dim = x.shape
         hc_dim = dim // hc_count
-        xf = x.float().reshape(n, hc_count, hc_dim)
-        gf = torch.sigmoid(gate.float().reshape(n, hc_count, hc_dim))
-        return ((gf * xf).sum(dim=1) / hc_count).to(x.dtype)
+        return ((torch.sigmoid(gate.float().reshape(n, hc_count, hc_dim)) * x.float().reshape(n, hc_count, hc_dim)).sum(dim=1) / hc_count).to(x.dtype)
 
     def _hc_combine_310p(
         residual: torch.Tensor,
@@ -642,6 +736,16 @@ def _patch_hc_310p() -> None:
         orig_init(self, config, *args, **kwargs)
         if get_ascend_device_type() == AscendDeviceType._310P:
             self._textgr_enabled = False
+            down = (
+                getattr(self, "input_mix_weight_down_block_inject", None)
+                if getattr(self, "use_combine", False)
+                else getattr(self, "input_mix_weight_down", None)
+            )
+            if down is not None:
+                down.skip_weight_nz_conversion = False
+            up = getattr(self, "input_mix_weight_up", None)
+            if up is not None:
+                up.skip_weight_nz_conversion = False
 
     def _prep_310p(self):
         if get_ascend_device_type() == AscendDeviceType._310P:
@@ -794,27 +898,62 @@ def _patch_ple_ops_310p() -> None:
                 conv_state[slot, :, :state_len].copy_(st_ck.to(conv_state.dtype))
 
         if mode == "decode":
-            num_reqs = token_indices.numel() if token_indices is not None else T_in
-            s_idx = state_indices.to("cpu").tolist()
-            h_init = has_initial_states.to("cpu").tolist() if has_initial_states is not None else [True] * num_reqs
-            t_map = token_indices.to("cpu").tolist() if token_indices is not None else list(range(num_reqs))
-            for r in range(num_reqs):
-                slot = int(s_idx[r])
-                ot = int(t_map[r])
-                if slot == NULL_BLOCK_ID or slot < 0:
-                    conv_out = torch.zeros(C, dtype=dtype, device=dev)
+            s_idx = state_indices.reshape(-1)
+            num_reqs = s_idx.shape[0]
+            valid = (s_idx != NULL_BLOCK_ID) & (s_idx >= 0)
+            safe_idx = torch.where(valid, s_idx, torch.zeros_like(s_idx)).to(torch.long)
+            if state_kc:
+                st = conv_state.index_select(0, safe_idx)[:, :state_len, :].transpose(1, 2)
+            else:
+                st = conv_state.index_select(0, safe_idx)[:, :, :state_len]
+            keep_init = valid
+            if has_initial_states is not None:
+                keep_init = keep_init & has_initial_states.reshape(-1)[:num_reqs].to(torch.bool)
+            st = torch.where(keep_init.view(num_reqs, 1, 1), st, torch.zeros_like(st))
+            if token_indices is not None:
+                t_idx = token_indices.reshape(-1).to(torch.long)
+                x_cur = inputs.index_select(0, t_idx).unsqueeze(-1)
+            else:
+                t_idx = None
+                x_cur = inputs[:num_reqs].unsqueeze(-1)
+            seq = torch.cat([st, x_cur], dim=-1)  # [R, C, state_len + 1]
+            c_val = F.conv1d(seq.float(), w, dilation=dilation, groups=C).squeeze(-1)  # [R, C]
+            conv_out = F.silu(c_val.to(dtype).float()).to(dtype)
+            conv_out = torch.where(valid.unsqueeze(-1), conv_out, torch.zeros_like(conv_out))
+            new_st = seq[:, :, -state_len:]
+            scatter_idx = torch.where(valid, s_idx, torch.full_like(s_idx, -1))
+            if conv_state.shape[1 if state_kc else 2] == state_len:
+                if conv_state.stride(-1) == 1:
+                    new_st_dst = new_st.transpose(1, 2) if state_kc else new_st
+                    _strided_scatter_rows_310p(conv_state, scatter_idx, new_st_dst)
                 else:
-                    st = _read_st(slot, bool(h_init[r]))
-                    x_cur = inputs[ot].unsqueeze(-1)  # [C, 1]
-                    seq = torch.cat([st, x_cur], dim=-1)  # [C, state_len+1]
-                    c_val = F.conv1d(seq.float().unsqueeze(0), w, dilation=dilation, groups=C)[0, :, 0]
-                    conv_out = F.silu(c_val.to(dtype).float()).to(dtype)
-                    _write_st(slot, seq[:, -state_len:])
+                    conv_state_cs = conv_state.transpose(-1, -2)
+                    new_st_dst = new_st if conv_state_cs.shape[1] == C else new_st.transpose(1, 2)
+                    _strided_scatter_rows_310p(conv_state_cs, scatter_idx, new_st_dst)
+            else:
+                existing = conv_state.index_select(0, safe_idx)
+                if state_kc:
+                    existing[:, :state_len, :] = new_st.transpose(1, 2).to(conv_state.dtype)
+                else:
+                    existing[:, :, :state_len] = new_st.to(conv_state.dtype)
+                if conv_state.stride(-1) == 1:
+                    _strided_scatter_rows_310p(conv_state, scatter_idx, existing)
+                else:
+                    _strided_scatter_rows_310p(conv_state.transpose(-1, -2), scatter_idx, existing.transpose(-1, -2))
+            if t_idx is not None:
                 if outer_residual is not None:
-                    ple_out = (residual[ot] + conv_out).to(dtype).float() + outer_residual[ot].float()
-                    residual[ot].copy_(ple_out.to(dtype))
+                    res_s = residual.index_select(0, t_idx)
+                    out_s = outer_residual.index_select(0, t_idx)
+                    ple_out = ((res_s + conv_out).to(dtype).float() + out_s.float()).to(dtype)
+                    residual.index_copy_(0, t_idx, ple_out)
                 else:
-                    residual[ot].copy_(conv_out)
+                    residual.index_copy_(0, t_idx, conv_out)
+            else:
+                if outer_residual is not None:
+                    ple_out = ((residual[:num_reqs] + conv_out).to(dtype).float() + outer_residual[:num_reqs].float()).to(dtype)
+                    residual[:num_reqs].copy_(ple_out)
+                else:
+                    residual[:num_reqs].copy_(conv_out)
         else:
             # prefill / spec
             qsl = query_start_loc.to("cpu").tolist()
@@ -1022,15 +1161,160 @@ def _patch_sampler_310p() -> None:
         return orig_cs(self, sampler)
     q4_ms.AscendQwen4ExpModelState.custom_sampler = _custom_sampler_and_kbs_310p
 
-    # Fill 310P MRoPE cos/sin slices in AscendQwen4ExpModelState.prepare_inputs
+    from vllm.models.qwen4_exp.amd import ple_layer as amd_ple_layer_mod
+
+    orig_ple_emb_fwd = amd_ple_layer_mod.Qwen4ExpNGramEmbedding.forward
+    def _ple_emb_fwd_310p(self, input_ids, query_start_loc, ngram_context):
+        if getattr(self, "_ple_staging_active", False) or torch.npu.is_current_stream_capturing():
+            buf = getattr(self, "_ple_staging_buf", None)
+            if buf is not None:
+                n = input_ids.reshape(-1).shape[0]
+                out = buf[:n]
+                host_emb = getattr(self, "ngram_embedding", None)
+                if host_emb is not None and getattr(host_emb, "reduce_results", False):
+                    out = host_emb._reduce_etp_embeddings(out)
+                return self._sp_shard_embeddings(out) if self.use_sequence_parallel else out
+        return orig_ple_emb_fwd(self, input_ids, query_start_loc, ngram_context)
+    amd_ple_layer_mod.Qwen4ExpNGramEmbedding.forward = _ple_emb_fwd_310p
+
+    def _get_ple_embeddings_310p(model_state):
+        cached = getattr(model_state, "_q4_310p_ple_embs", None)
+        if cached is None:
+            cached = [
+                m for m in model_state.model.modules()
+                if isinstance(m, amd_ple_layer_mod.Qwen4ExpNGramEmbedding)
+            ]
+            model_state._q4_310p_ple_embs = cached
+        return cached
+
+    def _ple_ngram_ids_cpu_fast(ids_cpu, qsl_cpu, ctx_cpu, mults_cpu, sizes_cpu, offsets_cpu, eos_token_id, heads_per_ngram):
+        num_tokens = ids_cpu.shape[0]
+        ctx_len = ctx_cpu.shape[1]
+        num_heads = ctx_len * heads_per_ngram
+        if num_tokens == 0:
+            return torch.empty((0, num_heads), dtype=torch.int64)
+        num_reqs = qsl_cpu.numel() - 1
+        tok_idx = torch.arange(num_tokens, dtype=torch.int64)
+        req = torch.bucketize(tok_idx, qsl_cpu[1:], right=True).clamp(max=max(num_reqs - 1, 0))
+        chunk_pos = tok_idx - qsl_cpu[req]
+        mixed = (ids_cpu * mults_cpu[0]).unsqueeze(1).expand(num_tokens, num_heads).clone()
+        ngram_order = (torch.arange(num_heads, dtype=torch.int64) // heads_per_ngram) + 2
+        crossed = torch.zeros(num_tokens, dtype=torch.bool)
+        for shift in range(1, ctx_len + 1):
+            in_step = chunk_pos >= shift
+            ctx_col = (ctx_len - shift + chunk_pos).clamp(0, ctx_len - 1)
+            step_tok = ids_cpu[(tok_idx - shift).clamp(min=0)]
+            ctx_tok = ctx_cpu[req, ctx_col]
+            cand = torch.where(in_step, step_tok, ctx_tok)
+            cand = torch.where(crossed, torch.full_like(cand, eos_token_id), cand)
+            crossed = crossed | (cand == eos_token_id)
+            term = (cand * mults_cpu[shift]).unsqueeze(1)
+            mask = (ngram_order > shift).unsqueeze(0)
+            mixed = torch.bitwise_xor(mixed, torch.where(mask, term, torch.zeros_like(term)))
+        return torch.remainder(mixed, sizes_cpu.unsqueeze(0)) + offsets_cpu.unsqueeze(0)
+
+    def _prepare_ple_staging_310p(model_state, num_tokens, ids_cpu, qsl_cpu, ctx_cpu, *, dummy=False):
+        import torch.nn.functional as F
+        for emb in _get_ple_embeddings_310p(model_state):
+            host_emb = emb.ngram_embedding
+            buf = getattr(emb, "_ple_staging_buf", None)
+            if buf is None or buf.shape[0] < model_state.max_num_tokens:
+                buf = torch.zeros(
+                    (model_state.max_num_tokens, emb.embedding_dim),
+                    dtype=host_emb.params_dtype,
+                    device=model_state.device,
+                )
+                emb._ple_staging_buf = buf
+            if dummy or num_tokens <= 0:
+                buf[: max(num_tokens, 0)].zero_()
+                emb._ple_staging_active = True
+                continue
+            cpu_consts = getattr(emb, "_ple_cpu_consts", None)
+            if cpu_consts is None:
+                cpu_consts = (
+                    emb.layer_multipliers.to("cpu", dtype=torch.int64),
+                    emb.ngram_heads_vocab_sizes.to("cpu", dtype=torch.int64),
+                    emb.ngram_heads_offsets.to("cpu", dtype=torch.int64),
+                )
+                emb._ple_cpu_consts = cpu_consts
+            mults_cpu, sizes_cpu, offsets_cpu = cpu_consts
+            ng_ids_cpu = _ple_ngram_ids_cpu_fast(
+                ids_cpu, qsl_cpu, ctx_cpu, mults_cpu, sizes_cpu, offsets_cpu,
+                emb.eos_token_id, emb.heads_per_ngram,
+            )
+            start = host_emb.shard_indices.org_vocab_start_index
+            end = host_emb.shard_indices.org_vocab_end_index
+            valid = (ng_ids_cpu >= start) & (ng_ids_cpu < end)
+            local_ids = torch.where(valid, ng_ids_cpu - start, torch.zeros_like(ng_ids_cpu))
+            gathered = F.embedding(local_ids, host_emb.weight)
+            if not bool(valid.all()):
+                gathered = gathered * valid.unsqueeze(-1).to(gathered.dtype)
+            res_cpu = gathered.reshape(num_tokens, emb.embedding_dim).to(dtype=host_emb.params_dtype)
+            buf[:num_tokens].copy_(res_cpu)
+            emb._ple_staging_active = True
+
+    # Fill 310P MRoPE cos/sin slices + hoisted CPU PLE staging in prepare_inputs & prepare_dummy_inputs
     orig_prep_inputs = q4_ms.AscendQwen4ExpModelState.prepare_inputs
     def _prep_inputs_310p(self, input_batch, req_states):
         out = orig_prep_inputs(self, input_batch, req_states)
         if getattr(self.model_config, "uses_mrope", False) and "positions" in out:
             from vllm_ascend._310p.ops.rotary_embedding import prepare_mrope_cos_sin_slices_from_runner
             prepare_mrope_cos_sin_slices_from_runner(self, out["positions"])
+        if getattr(self, "uses_ngram_embedding", False) and "ngram_context" in out:
+            num_tokens = int(getattr(input_batch, "num_tokens_after_padding", input_batch.input_ids.shape[0]))
+            if getattr(input_batch, "input_ids_cpu", None) is not None:
+                ids_cpu = input_batch.input_ids_cpu[:num_tokens].to(torch.int64)
+            else:
+                ids_cpu = input_batch.input_ids[:num_tokens].to("cpu", dtype=torch.int64)
+            qsl_len = out["query_start_loc"].numel()
+            if getattr(input_batch, "query_start_loc_np", None) is not None:
+                qsl_cpu = torch.from_numpy(input_batch.query_start_loc_np[:qsl_len]).to(torch.int64)
+            else:
+                qsl_cpu = out["query_start_loc"].to("cpu", dtype=torch.int64)
+            num_reqs = int(input_batch.num_reqs)
+            if qsl_len > num_reqs + 1:
+                qsl_cpu = qsl_cpu.clone()
+                qsl_cpu[num_reqs + 1 :].fill_(num_tokens)
+            ctx_cpu = getattr(self, "_last_ngram_ctx_cpu", None)
+            if ctx_cpu is None or ctx_cpu.shape != out["ngram_context"].shape:
+                ctx_cpu = out["ngram_context"].to("cpu", dtype=torch.int64)
+            _prepare_ple_staging_310p(self, num_tokens, ids_cpu, qsl_cpu, ctx_cpu, dummy=False)
         return out
     q4_ms.AscendQwen4ExpModelState.prepare_inputs = _prep_inputs_310p
+
+    orig_prep_dummy = q4_ms.AscendQwen4ExpModelState.prepare_dummy_inputs
+    def _prep_dummy_inputs_310p(self, num_reqs, num_tokens):
+        out = orig_prep_dummy(self, num_reqs, num_tokens)
+        if getattr(self.model_config, "uses_mrope", False) and "positions" in out:
+            from vllm_ascend._310p.ops.rotary_embedding import prepare_mrope_cos_sin_slices_from_runner
+            prepare_mrope_cos_sin_slices_from_runner(self, out["positions"])
+        if getattr(self, "uses_ngram_embedding", False):
+            _prepare_ple_staging_310p(self, num_tokens, None, None, None, dummy=True)
+        return out
+    q4_ms.AscendQwen4ExpModelState.prepare_dummy_inputs = _prep_dummy_inputs_310p
+
+    orig_ms_prepare_attn = q4_ms.AscendQwen4ExpModelState.prepare_attn
+    def _prep_attn_310p(self, *args, **kwargs):
+        from vllm.config.compilation import CUDAGraphMode
+        input_batch = args[0] if len(args) > 0 else kwargs["input_batch"]
+        cudagraph_mode = args[1] if len(args) > 1 else kwargs.get("cudagraph_mode")
+        for_capture = args[6] if len(args) > 6 else kwargs.get("for_capture", False)
+        if not hasattr(self, "_capture_seq_lens_by_ptr"):
+            self._capture_seq_lens_by_ptr = {}
+        if for_capture:
+            ptr = input_batch.seq_lens.data_ptr()
+            rec = self._capture_seq_lens_by_ptr.get(ptr)
+            if rec is None or input_batch.seq_lens.numel() > rec.numel():
+                self._capture_seq_lens_by_ptr[ptr] = input_batch.seq_lens
+        elif cudagraph_mode == CUDAGraphMode.FULL:
+            rt_sl = input_batch.seq_lens
+            for cap_sl in self._capture_seq_lens_by_ptr.values():
+                n_cp = min(cap_sl.numel(), rt_sl.numel())
+                cap_sl[:n_cp].copy_(rt_sl[:n_cp], non_blocking=True)
+                if n_cp < cap_sl.numel():
+                    cap_sl[n_cp:].zero_()
+        return orig_ms_prepare_attn(self, *args, **kwargs)
+    q4_ms.AscendQwen4ExpModelState.prepare_attn = _prep_attn_310p
 
     # Read PLE ngram_context from 310P's CPU-owned num_computed_tokens_cpu & all_token_ids.cpu
     # (on 310P MRv2, .gpu views are not UVA-synced after CPU-side decode token updates).
@@ -1038,7 +1322,14 @@ def _patch_sampler_310p() -> None:
         num_reqs = input_batch.num_reqs
         context = self.ngram_context
         context.fill_(self.ngram_eos_token_id)
+        ctx_full_cpu = getattr(self, "_ngram_ctx_cpu_buf", None)
+        if ctx_full_cpu is None or ctx_full_cpu.shape != context.shape:
+            ctx_full_cpu = torch.full(context.shape, self.ngram_eos_token_id, dtype=torch.int64)
+            self._ngram_ctx_cpu_buf = ctx_full_cpu
+        else:
+            ctx_full_cpu.fill_(self.ngram_eos_token_id)
         if num_reqs == 0:
+            self._last_ngram_ctx_cpu = ctx_full_cpu
             return context
         requests_cpu = input_batch.idx_mapping[:num_reqs].to("cpu", dtype=torch.long)
         if hasattr(req_states, "num_computed_tokens_cpu"):
@@ -1047,13 +1338,18 @@ def _patch_sampler_310p() -> None:
             starts_cpu = req_states.num_computed_tokens.gpu.index_select(
                 0, input_batch.idx_mapping[:num_reqs].long()
             ).to("cpu", dtype=torch.long)
-        offsets_cpu = self.ngram_context_offsets.to("cpu", dtype=torch.long)
+        offsets_cpu = getattr(self, "_ngram_ctx_offsets_cpu", None)
+        if offsets_cpu is None:
+            offsets_cpu = self.ngram_context_offsets.to("cpu", dtype=torch.long)
+            self._ngram_ctx_offsets_cpu = offsets_cpu
         indices = starts_cpu.unsqueeze(1) + offsets_cpu.unsqueeze(0)
         token_ids_cpu = req_states.all_token_ids.cpu
         valid = (indices >= 0) & (indices < token_ids_cpu.shape[1])
         safe_idx = indices.clamp(0, token_ids_cpu.shape[1] - 1)
         history = token_ids_cpu[requests_cpu.unsqueeze(1), safe_idx].to(torch.int64)
         ctx_cpu = torch.where(valid, history, torch.full_like(history, self.ngram_eos_token_id))
+        ctx_full_cpu[:num_reqs].copy_(ctx_cpu)
+        self._last_ngram_ctx_cpu = ctx_full_cpu
         context[:num_reqs].copy_(ctx_cpu.to(device=context.device, dtype=context.dtype))
         return context
 
@@ -1088,14 +1384,55 @@ def _patch_sampler_310p() -> None:
         return orig_mrope_fwd(self, positions, query, key)
     rope310.AscendMRotaryEmbedding310.forward_oot = _mrope_fwd_safe
 
+    from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_slice
     orig_rope_fwd = rope310.AscendRotaryEmbedding310.forward_oot
-    def _rope_fwd_safe(self, positions, query, key=None, offsets=None):
-        try:
-            return orig_rope_fwd(self, positions, query, key, offsets)
-        except RuntimeError as exc:
-            if "cos != nullptr" in str(exc):
-                return self.forward_native(positions, query, key, offsets) if offsets is not None else self.forward_native(positions, query, key)
-            raise
+
+    def _rope_fwd_safe(
+        self,
+        positions: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor | None = None,
+        offsets: torch.Tensor | None = None,
+        is_neox_style_override: bool | None = None,
+        out_dtype: torch.dtype | None = None,
+    ):
+        if out_dtype is not None or offsets is not None or key is None:
+            if offsets is not None:
+                return self.forward_native(positions, query, key, offsets)
+            return self.forward_native(positions, query, key)
+        cos, sin = get_cos_and_sin_slice()
+        if cos is not None and sin is not None and cos.shape[1] >= query.shape[0]:
+            return orig_rope_fwd(self, positions, query, key, offsets, is_neox_style_override, out_dtype)
+        # Exception-free 310P path when global cos/sin slices are uninitialized (e.g. VL/QSA partial RoPE)
+        if self.cos_sin_cache.device != query.device:
+            self.cos_sin_cache = self.cos_sin_cache.to(query.device)
+        if self.cos_sin_cache.dtype != query.dtype:
+            self.cos_sin_cache = self.cos_sin_cache.to(query.dtype)
+        is_neox = self.is_neox_style if is_neox_style_override is None else is_neox_style_override
+        if (
+            positions.ndim == 1
+            and query.dtype in (torch.float16, torch.bfloat16)
+            and self.cos_sin_cache.shape[-1] == self.rotary_dim
+        ):
+            num_tokens = query.shape[0]
+            if self.rotary_dim < self.head_size:
+                qs, ks = query.shape, key.shape
+                qv = query.view(num_tokens, -1, self.head_size)
+                kv = key.view(num_tokens, -1, self.head_size)
+                qr = qv[..., : self.rotary_dim].contiguous().view(num_tokens, -1)
+                kr = kv[..., : self.rotary_dim].contiguous().view(num_tokens, -1)
+                torch_npu._npu_rotary_embedding(positions, qr, kr, self.rotary_dim, self.cos_sin_cache, is_neox)
+                q_out = torch.cat((qr.view(num_tokens, -1, self.rotary_dim), qv[..., self.rotary_dim :]), dim=-1).reshape(qs)
+                k_out = torch.cat((kr.view(num_tokens, -1, self.rotary_dim), kv[..., self.rotary_dim :]), dim=-1).reshape(ks)
+                return q_out, k_out
+            if self.rotary_dim == self.head_size:
+                qs, ks = query.shape, key.shape
+                qr = query.contiguous().view(num_tokens, -1)
+                kr = key.contiguous().view(num_tokens, -1)
+                torch_npu._npu_rotary_embedding(positions, qr, kr, self.head_size, self.cos_sin_cache, is_neox)
+                return qr.view(qs), kr.view(ks)
+        return self.forward_native(positions, query, key)
+
     rope310.AscendRotaryEmbedding310.forward_oot = _rope_fwd_safe
 
 
@@ -1258,7 +1595,7 @@ def _patch_gdn_310p() -> None:
                 )
             valid = (flat_idx != pad_slot_id) & (flat_idx >= 0)
             safe_idx = torch.where(valid, flat_idx, torch.zeros_like(flat_idx)).to(torch.long)
-            sub_states = conv_states.index_select(0, safe_idx).contiguous()
+            sub_states = _strided_gather_rows_310p(conv_states, safe_idx)
             local_idx = torch.where(
                 valid,
                 torch.arange(n, dtype=flat_idx.dtype, device=flat_idx.device),
@@ -1270,9 +1607,8 @@ def _patch_gdn_310p() -> None:
                 initial_state_mode=initial_state_mode, num_accepted_tokens=num_accepted_tokens,
                 activation_mode=activation_mode, pad_slot_id=pad_slot_id, run_mode=run_mode,
             )
-            old_states = conv_states.index_select(0, safe_idx)
-            blended = torch.where(valid.view(n, 1, 1), sub_states, old_states)
-            conv_states.index_copy_(0, safe_idx, blended)
+            scatter_idx = torch.where(valid, flat_idx, torch.full_like(flat_idx, -1))
+            _strided_scatter_rows_310p(conv_states, scatter_idx, sub_states)
             return out
 
         setattr(torch.ops._C_ascend, "npu_causal_conv1d_310", _npu_causal_conv1d_310_strided_safe)
@@ -1342,7 +1678,7 @@ def _patch_gdn_310p() -> None:
                 )
             valid = flat_idx >= 0
             safe_idx = torch.where(valid, flat_idx, torch.zeros_like(flat_idx)).to(torch.long)
-            sub_state = state.index_select(0, safe_idx).contiguous()
+            sub_state = _strided_gather_rows_310p(state, safe_idx)
             local_idx = torch.where(
                 valid,
                 torch.arange(n, dtype=flat_idx.dtype, device=flat_idx.device),
@@ -1354,9 +1690,8 @@ def _patch_gdn_310p() -> None:
                 num_accepted_tokens=num_accepted_tokens,
                 use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
             )
-            old_state = state.index_select(0, safe_idx)
-            blended = torch.where(valid.view(n, 1, 1, 1), sub_state, old_state)
-            state.index_copy_(0, safe_idx, blended)
+            scatter_idx = torch.where(valid, flat_idx, torch.full_like(flat_idx, -1))
+            _strided_scatter_rows_310p(state, scatter_idx, sub_state)
             return out
 
         fla_gdn310.npu_recurrent_gated_delta_rule_310 = _npu_recurrent_gdn_310_strided_safe
@@ -1393,6 +1728,72 @@ def _patch_gdn_310p() -> None:
 
         fla_chunk.chunk_gated_delta_rule_310 = _chunk_gdr_310_py
         attn_gdn310.chunk_gated_delta_rule_310 = _chunk_gdr_310_py
+
+
+def _strided_gather_rows_310p(
+    src: torch.Tensor,
+    safe_idx: torch.Tensor,
+) -> torch.Tensor:
+    """O(n) gather from any non-contiguous strided pool via backing_2d.index_select."""
+    n = safe_idx.shape[0]
+    if n > 0 and not src.is_contiguous() and src.ndim >= 2 and src.shape[0] > 0:
+        s0 = src.stride(0)
+        inner = math.prod(src.shape[1:])
+        if s0 > inner > 0 and src.stride(-1) == 1 and src[0].is_contiguous():
+            chunk = math.gcd(s0, inner)
+            if chunk > 0 and s0 % chunk == 0 and inner % chunk == 0:
+                cps = s0 // chunk
+                n_chunks = inner // chunk
+                total_chunks = (src.shape[0] - 1) * cps + n_chunks
+                backing_2d = torch.as_strided(
+                    src,
+                    (total_chunks, chunk),
+                    (chunk, 1),
+                    storage_offset=src.storage_offset(),
+                )
+                offsets = torch.arange(n_chunks, dtype=torch.int32, device=src.device).unsqueeze(0)
+                chunk_idx = (safe_idx.to(torch.int32).unsqueeze(1) * cps + offsets).reshape(-1).to(torch.long)
+                return backing_2d.index_select(0, chunk_idx).reshape(n, *src.shape[1:]).contiguous()
+    return src.index_select(0, safe_idx).contiguous()
+
+
+def _strided_scatter_rows_310p(
+    dst: torch.Tensor,
+    slot_idx: torch.Tensor,
+    src: torch.Tensor,
+) -> None:
+    """Zero-sync O(n) in-place scatter into a strided pool via npu_scatter_nd_update_. Negative indices are skipped."""
+    n = slot_idx.shape[0]
+    if n == 0:
+        return
+    if dst.ndim >= 2 and dst.shape[0] > 0:
+        s0 = dst.stride(0)
+        inner = math.prod(dst.shape[1:])
+        if inner > 0 and dst.stride(-1) == 1 and dst[0].is_contiguous():
+            chunk = math.gcd(s0, inner)
+            if chunk > 0 and s0 % chunk == 0 and inner % chunk == 0:
+                cps = s0 // chunk
+                n_chunks = inner // chunk
+                total_chunks = (dst.shape[0] - 1) * cps + n_chunks
+                backing_2d = torch.as_strided(
+                    dst,
+                    (total_chunks, chunk),
+                    (chunk, 1),
+                    storage_offset=dst.storage_offset(),
+                )
+                offsets = torch.arange(n_chunks, dtype=torch.int32, device=dst.device).unsqueeze(0)
+                idx_int32 = slot_idx.to(torch.int32).unsqueeze(1)
+                idx_nd = torch.where(
+                    idx_int32 >= 0,
+                    idx_int32 * cps + offsets,
+                    torch.full((n, n_chunks), -1, dtype=torch.int32, device=dst.device),
+                ).reshape(-1, 1)
+                src_c = src.to(dst.dtype).reshape(n * n_chunks, chunk).contiguous()
+                torch_npu.npu_scatter_nd_update_(backing_2d, idx_nd, src_c)
+                return
+    valid = slot_idx >= 0
+    if bool(valid.any()):
+        dst.index_copy_(0, slot_idx[valid].to(torch.long), src[valid].to(dst.dtype))
 
 
 def apply_patch() -> None:
