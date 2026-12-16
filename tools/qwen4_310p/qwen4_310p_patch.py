@@ -41,6 +41,21 @@ _SHARED_GATE = re.compile(
 _PACKED_EXPERT = re.compile(
     r"^(?:model\.)?(?:language_model\.)?layers\.\d+\.mlp\.experts\.(gate_up_proj|down_proj)$"
 )
+_MTP_SIDE_CAR = re.compile(
+    r"^(?:model\.)?(?:language_model\.)?mtp\.layers\.(\d+)\.mlp\.experts\.(\d+)\."
+    r"(gate_proj|up_proj|down_proj)\.(weight|weight_scale|weight_offset)$"
+)
+_MTP_ROUTER = re.compile(r"^(?:model\.)?(?:language_model\.)?mtp\.layers\.(\d+)\.mlp\.gate\.weight$")
+_MTP_SHARED = re.compile(
+    r"^(?:model\.)?(?:language_model\.)?mtp\.layers\.(\d+)\.mlp\.shared_expert\."
+    r"(gate_proj|up_proj|down_proj)\.weight$"
+)
+_MTP_SHARED_GATE = re.compile(
+    r"^(?:model\.)?(?:language_model\.)?mtp\.layers\.(\d+)\.mlp\.shared_expert_gate\.weight$"
+)
+_MTP_PACKED_EXPERT = re.compile(
+    r"^(?:model\.)?(?:language_model\.)?mtp\.layers\.\d+\.mlp\.experts\.(gate_up_proj|down_proj)$"
+)
 
 
 def _load_w4_runtime():
@@ -165,7 +180,7 @@ def _patch_qwen4_decoder_and_loader() -> None:
             return orig_decoder_init(self, vllm_config, layer_type, prefix)
 
         config = vllm_config.model_config.hf_text_config
-        use_w4 = _w4_metadata(config) is not None and "mtp" not in prefix.split(".")
+        use_w4 = _w4_metadata(config) is not None
         target_dtype = vllm_config.model_config.dtype
 
         def _hc_config_fp16(*args, **kwargs):
@@ -225,8 +240,38 @@ def _patch_qwen4_decoder_and_loader() -> None:
 
     upstream_model.Qwen4ExpModel.__init__ = _model_init_310p
 
-    def _get_layer_mlp(root_obj, idx: int):
+    try:
+        from vllm.models.qwen4_exp.amd import mtp as upstream_mtp
+        orig_mtp_pred_init = upstream_mtp.Qwen4ExpMultiTokenPredictor.__init__
+
+        def _mtp_pred_init_310p(self, *, vllm_config, prefix: str = ""):
+            if get_ascend_device_type() != AscendDeviceType._310P:
+                return orig_mtp_pred_init(self, vllm_config=vllm_config, prefix=prefix)
+            target_dtype = vllm_config.model_config.dtype
+            orig_mtp_hc_cfg = upstream_mtp.HyperConnectionConfig
+
+            def _hc_cfg_fp16(*args, **kwargs):
+                kwargs["params_dtype"] = target_dtype
+                return orig_mtp_hc_cfg(*args, **kwargs)
+
+            upstream_mtp.HyperConnectionConfig = _hc_cfg_fp16
+            upstream_model.HyperConnectionConfig = _hc_cfg_fp16
+            try:
+                orig_mtp_pred_init(self, vllm_config=vllm_config, prefix=prefix)
+            finally:
+                upstream_mtp.HyperConnectionConfig = orig_mtp_hc_cfg
+                upstream_model.HyperConnectionConfig = orig_hc_config
+
+        upstream_mtp.Qwen4ExpMultiTokenPredictor.__init__ = _mtp_pred_init_310p
+    except Exception:
+        pass
+
+    def _get_layer_mlp(root_obj, idx: int, *, is_mtp: bool = False):
         root = getattr(root_obj, "language_model", root_obj)
+        if is_mtp:
+            start_idx = getattr(root.model, "mtp_start_layer_idx", 0)
+            if idx >= start_idx:
+                idx = idx - start_idx
         layers = root.model.layers
         if idx < 0 or idx >= len(layers):
             return None
@@ -249,32 +294,34 @@ def _patch_qwen4_decoder_and_loader() -> None:
 
             root = getattr(self, "language_model", self)
             num_layers = len(root.model.layers)
+            is_mtp = hasattr(root.model, "mtp_start_layer_idx")
 
             def _remaining():
                 for name, tensor in weights:
-                    m_lay = re.match(r"^(?:model\.)?(?:language_model\.)?layers\.(\d+)\.", name)
-                    if m_lay and int(m_lay.group(1)) >= num_layers:
-                        handled.add(name)
-                        continue
-                    m = _SIDE_CAR.fullmatch(name)
+                    if not is_mtp:
+                        m_lay = re.match(r"^(?:model\.)?(?:language_model\.)?layers\.(\d+)\.", name)
+                        if m_lay and int(m_lay.group(1)) >= num_layers:
+                            handled.add(name)
+                            continue
+                    m = (_MTP_SIDE_CAR if is_mtp else _SIDE_CAR).fullmatch(name)
                     if m:
                         layer, expert, proj, kind = m.groups()
-                        mlp = _get_layer_mlp(self, int(layer))
+                        mlp = _get_layer_mlp(self, int(layer), is_mtp=is_mtp)
                         if isinstance(mlp, moe_cls):
                             mlp.load_projection(int(expert), proj, kind, tensor)
                             handled.add(name)
                             continue
-                    m = _ROUTER.fullmatch(name)
+                    m = (_MTP_ROUTER if is_mtp else _ROUTER).fullmatch(name)
                     if m:
-                        mlp = _get_layer_mlp(self, int(m.group(1)))
+                        mlp = _get_layer_mlp(self, int(m.group(1)), is_mtp=is_mtp)
                         if isinstance(mlp, moe_cls):
                             target = mlp.gate
                             target.data.copy_(tensor.to(device=target.device, dtype=target.dtype))
                             handled.add(name)
                             continue
-                    m = _SHARED.fullmatch(name)
+                    m = (_MTP_SHARED if is_mtp else _SHARED).fullmatch(name)
                     if m:
-                        mlp = _get_layer_mlp(self, int(m.group(1)))
+                        mlp = _get_layer_mlp(self, int(m.group(1)), is_mtp=is_mtp)
                         if isinstance(mlp, moe_cls):
                             proj = m.group(2)
                             target = {
@@ -292,15 +339,15 @@ def _patch_qwen4_decoder_and_loader() -> None:
                             target.data.copy_(tensor.to(device=target.device, dtype=target.dtype))
                             handled.add(name)
                             continue
-                    m = _SHARED_GATE.fullmatch(name)
+                    m = (_MTP_SHARED_GATE if is_mtp else _SHARED_GATE).fullmatch(name)
                     if m:
-                        mlp = _get_layer_mlp(self, int(m.group(1)))
+                        mlp = _get_layer_mlp(self, int(m.group(1)), is_mtp=is_mtp)
                         if isinstance(mlp, moe_cls):
                             target = mlp.shared_expert_gate
                             target.data.copy_(tensor.to(device=target.device, dtype=target.dtype))
                             handled.add(name)
                             continue
-                    if _PACKED_EXPERT.fullmatch(name):
+                    if (_MTP_PACKED_EXPERT if is_mtp else _PACKED_EXPERT).fullmatch(name):
                         handled.add(name)
                         continue
                     yield name, tensor
@@ -336,24 +383,47 @@ def _patch_qwen4_decoder_and_loader() -> None:
                         ):
                             p.data = torch_npu.npu_format_cast(p.data.contiguous(), 29)
 
-            # Cast lm_head.weight to FRACTAL_NZ on 310P.
-            lm_head = getattr(root, "lm_head", None)
-            if lm_head is not None and hasattr(lm_head, "weight") and lm_head.weight is not None:
-                w = lm_head.weight
-                if (
-                    w.device.type == "npu"
-                    and w.dtype == torch.float16
-                    and w.ndim == 2
-                    and w.shape[0] % 16 == 0
-                    and w.shape[1] % 16 == 0
-                ):
-                    w.data = torch_npu.npu_format_cast(w.data.contiguous(), 29)
+            if is_mtp:
+                for attr in ("fc_embedding", "fc_hidden"):
+                    fc = getattr(root.model, attr, None)
+                    w_fc = getattr(fc, "weight", None) if fc is not None else None
+                    if (
+                        w_fc is not None
+                        and w_fc.device.type == "npu"
+                        and w_fc.dtype == torch.float16
+                        and w_fc.ndim == 2
+                        and w_fc.shape[0] % 16 == 0
+                        and w_fc.shape[1] % 16 == 0
+                        and torch_npu.get_npu_format(w_fc) != 29
+                    ):
+                        w_fc.data = torch_npu.npu_format_cast(w_fc.data.contiguous(), 29)
+            if os.environ.get("QWEN4_310P_DENSE_W8A8", "0") == "1":
+                _quantize_selective_dense_w8a8_310p(root)
+            else:
+                # Cast lm_head.weight to FRACTAL_NZ on 310P.
+                lm_head = getattr(root, "lm_head", None)
+                if lm_head is not None and hasattr(lm_head, "weight") and lm_head.weight is not None:
+                    w = lm_head.weight
+                    if (
+                        w.device.type == "npu"
+                        and w.dtype == torch.float16
+                        and w.ndim == 2
+                        and w.shape[0] % 16 == 0
+                        and w.shape[1] % 16 == 0
+                        and torch_npu.get_npu_format(w) != 29
+                    ):
+                        w.data = torch_npu.npu_format_cast(w.data.contiguous(), 29)
             return loaded
 
         cls.load_weights = _load_weights_w4
 
     _wrap_load_weights(ascend_model.AscendQwen4ExpForConditionalGeneration)
     _wrap_load_weights(ascend_model.AscendQwen4ExpForCausalLM)
+    try:
+        from vllm_ascend.models.qwen4_exp import mtp as ascend_mtp
+        _wrap_load_weights(ascend_mtp.AscendQwen4ExpMTP)
+    except Exception:
+        pass
 
 
 
@@ -534,12 +604,20 @@ def _patch_qsa_fp16_310p() -> None:
         gqa_group = num_heads // num_kv_heads
         scale = self.scale
 
-        # Pure-device fixed-shape masked paged GQA for graph capture & pure 1-tok/req decode (ZERO D2H syncs!)
+        # Pure-device fixed-shape masked paged GQA for graph capture & uniform q_len >= 1 decode/spec verify (ZERO D2H syncs!)
         is_capturing = torch.npu.is_current_stream_capturing()
         req_plan = getattr(attn_metadata, "qsa_request_plan", None)
         max_q_len = getattr(attn_metadata, "max_query_len", 1)
-        if is_capturing or (req_plan is None and max_q_len == 1 and num_tokens == seq_lens.shape[0]):
-            B = num_tokens
+        B_seq = seq_lens.shape[0]
+        uniform_q_len = num_tokens // B_seq if (B_seq > 0 and num_tokens % B_seq == 0) else 0
+        if is_capturing or (
+            req_plan is None
+            and uniform_q_len >= 1
+            and (uniform_q_len == 1 or max_q_len == uniform_q_len)
+            and max_q_len <= uniform_q_len
+        ):
+            B = B_seq
+            q_len = uniform_q_len if uniform_q_len >= 1 else 1
             bt = attn_metadata.block_table[:B]
             MB = bt.shape[1]
             MKV = MB * block_size
@@ -547,21 +625,79 @@ def _patch_qsa_fp16_310p() -> None:
             flat_blks = bt.clamp(0, num_kv_blocks - 1).to(torch.long).reshape(-1)
             k_seq = _strided_gather_rows_310p(key_cache, flat_blks).reshape(B, MKV, num_kv_heads, head_dim)
             v_seq = _strided_gather_rows_310p(value_cache, flat_blks).reshape(B, MKV, num_kv_heads, head_dim)
-            q_r = query[:B].reshape(B * num_kv_heads, gqa_group, head_dim)
-            k_r = k_seq.transpose(1, 2).reshape(B * num_kv_heads, MKV, head_dim)
-            v_r = v_seq.transpose(1, 2).reshape(B * num_kv_heads, MKV, head_dim)
-            scores = torch.bmm(q_r, k_r.transpose(1, 2)).float() * scale
             sl = seq_lens[:B]
-            valid_req = (sl > 0) & (logical_positions[:B] >= 0)
-            safe_sl = sl.clamp(min=1).view(B, 1, 1, 1)
-            k_pos = torch.arange(MKV, dtype=sl.dtype, device=sl.device).view(1, 1, 1, MKV)
-            mask = (k_pos >= safe_sl).expand(B, num_kv_heads, gqa_group, MKV).reshape(B * num_kv_heads, gqa_group, MKV)
-            scores = scores.masked_fill(mask, float("-inf"))
-            attn_w = F.softmax(scores, dim=-1).to(query.dtype)
-            ctx = torch.bmm(attn_w, v_r)
-            ctx_out = ctx.reshape(B, num_heads, head_dim)
-            ctx_out = torch.where(valid_req.view(B, 1, 1), ctx_out, torch.zeros_like(ctx_out))
-            output[:B].copy_(ctx_out.to(output.dtype))
+            lpos = logical_positions[: B * q_len].reshape(B, q_len)
+            valid_tok = (sl.unsqueeze(1) > 0) & (lpos >= 0)
+            safe_sl = sl.clamp(min=1).view(B, 1, 1)
+            safe_qpos = lpos.clamp(min=0).view(B, q_len, 1)
+            k_pos = torch.arange(MKV, dtype=sl.dtype, device=sl.device).view(1, 1, MKV)
+            if num_kv_heads == 1:
+                q_r = (
+                    query[: B * q_len]
+                    .reshape(B, q_len, gqa_group, head_dim)
+                    .transpose(1, 2)
+                    .reshape(B, gqa_group * q_len, head_dim)
+                )
+                k_r = k_seq.reshape(B, MKV, head_dim)
+                v_r = v_seq.reshape(B, MKV, head_dim)
+                mask = ((k_pos >= safe_sl) | (k_pos > safe_qpos)).unsqueeze(1).expand(
+                    B, gqa_group, q_len, MKV
+                ).reshape(B, gqa_group * q_len, MKV)
+                scores = (torch.bmm(q_r, k_r.transpose(1, 2)).float() * scale).masked_fill(mask, float("-inf"))
+                attn_w = F.softmax(scores, dim=-1).to(query.dtype)
+                ctx_out = (
+                    torch.bmm(attn_w, v_r)
+                    .reshape(B, gqa_group, q_len, head_dim)
+                    .transpose(1, 2)
+                    .reshape(B, q_len, num_heads, head_dim)
+                )
+            elif MKV >= 512:
+                # Per-KV-head BMM avoids slow (B, MKV, Hkv, D) -> transpose(1, 2) vector copy on 310P.
+                q_r = (
+                    query[: B * q_len]
+                    .reshape(B, q_len, num_kv_heads, gqa_group, head_dim)
+                    .permute(0, 2, 3, 1, 4)
+                    .reshape(B, num_kv_heads, gqa_group * q_len, head_dim)
+                )
+                mask_h = ((k_pos >= safe_sl) | (k_pos > safe_qpos)).unsqueeze(1).expand(
+                    B, gqa_group, q_len, MKV
+                ).reshape(B, gqa_group * q_len, MKV)
+                ctx_heads = []
+                for h in range(num_kv_heads):
+                    sc_h = (torch.bmm(q_r[:, h], k_seq[:, :, h, :].transpose(1, 2)).float() * scale).masked_fill(
+                        mask_h, float("-inf")
+                    )
+                    aw_h = F.softmax(sc_h, dim=-1).to(query.dtype)
+                    ctx_heads.append(torch.bmm(aw_h, v_seq[:, :, h, :]).reshape(B, gqa_group, q_len, head_dim))
+                ctx_out = (
+                    torch.stack(ctx_heads, dim=1)
+                    .permute(0, 3, 1, 2, 4)
+                    .reshape(B, q_len, num_heads, head_dim)
+                )
+            else:
+                q_r = (
+                    query[: B * q_len]
+                    .reshape(B, q_len, num_kv_heads, gqa_group, head_dim)
+                    .permute(0, 2, 3, 1, 4)
+                    .reshape(B * num_kv_heads, gqa_group * q_len, head_dim)
+                )
+                k_r = k_seq.transpose(1, 2).reshape(B * num_kv_heads, MKV, head_dim)
+                v_r = v_seq.transpose(1, 2).reshape(B * num_kv_heads, MKV, head_dim)
+                mask = ((k_pos >= safe_sl) | (k_pos > safe_qpos)).unsqueeze(2).expand(
+                    B, num_kv_heads, gqa_group, q_len, MKV
+                ).reshape(B * num_kv_heads, gqa_group * q_len, MKV)
+                scores = (torch.bmm(q_r, k_r.transpose(1, 2)).float() * scale).masked_fill(mask, float("-inf"))
+                attn_w = F.softmax(scores, dim=-1).to(query.dtype)
+                ctx_out = (
+                    torch.bmm(attn_w, v_r)
+                    .reshape(B, num_kv_heads, gqa_group, q_len, head_dim)
+                    .permute(0, 3, 1, 2, 4)
+                    .reshape(B, q_len, num_heads, head_dim)
+                )
+            ctx_out = torch.where(valid_tok.view(B, q_len, 1, 1), ctx_out, torch.zeros_like(ctx_out)).reshape(
+                B * q_len, num_heads, head_dim
+            )
+            output[: B * q_len].copy_(ctx_out.to(output.dtype))
             return output
 
         # Cache host metadata on attn_metadata so all 10 QSA layers share one D2H copy per step.
@@ -636,6 +772,116 @@ def _patch_qsa_fp16_310p() -> None:
         return output
 
     ascend_qsa.AscendQSAImpl._dispatch_qsa = _dispatch_qsa_310p
+
+    # E7-A v2: Replace heavy A2/A3 QSAIndexerMetadataBuilder.build() & prepare_step_metadata on 310P
+    # (~14 ms/step saved by eliminating unused k_work searchsorted, circular_slot_mapping, and NPU syncs).
+    from vllm.models.qwen4_exp.common import qsa_indexer as common_qsa_idx
+    from vllm.v1.attention.backends.utils import split_decodes_and_prefills as _split_decodes_prefills
+
+    def _qsa_idx_build_310p(self, common_prefix_len: int, common_attn_metadata, fast_build: bool = False):
+        del common_prefix_len, fast_build
+        num_tokens = int(common_attn_metadata.num_actual_tokens)
+        if not self.is_circular_buffer:
+            return common_qsa_idx.QSAIndexerMetadata(
+                block_table=common_attn_metadata.block_table_tensor,
+                slot_mapping=common_attn_metadata.slot_mapping[:num_tokens],
+                seq_lens=common_attn_metadata.seq_lens,
+                query_start_loc=common_attn_metadata.query_start_loc,
+                token_to_req=self.token_to_req_buffer[:num_tokens],
+                logical_positions=self.logical_positions_buffer[:num_tokens],
+                visible_blocks=self.visible_blocks_buffer[:num_tokens],
+                k_work_metadata=self.k_work_metadata_buffer[:0],
+                num_actual_tokens=num_tokens,
+                num_decodes=0,
+                num_decode_tokens=0,
+                num_prefills=common_attn_metadata.num_reqs,
+                num_prefill_tokens=num_tokens,
+                max_query_len=common_attn_metadata.max_query_len,
+                decode_query_len=0,
+                max_seq_len=common_attn_metadata.max_seq_len,
+                storage_block_size=self.storage_block_size,
+                compress_ratio=self.compress_ratio,
+            )
+
+        import numpy as _np
+        decode_threshold = self.reorder_batch_threshold
+        assert decode_threshold is not None
+        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = _split_decodes_prefills(
+            common_attn_metadata,
+            decode_threshold=decode_threshold,
+            require_uniform=True,
+        )
+        decode_query_len = 0
+        qsl_cpu = common_attn_metadata.query_start_loc_cpu
+        if num_decodes > 0:
+            query_lens_cpu = torch.diff(qsl_cpu[: num_decodes + 1])
+            nz = query_lens_cpu[query_lens_cpu > 0]
+            if nz.numel() > 0:
+                decode_query_len = int(nz[0].item())
+
+        t2r = self.token_to_req_buffer[:num_tokens]
+        lpos = self.logical_positions_buffer[:num_tokens]
+        if num_tokens > 0:
+            qsl_np = qsl_cpu.numpy()
+            num_mapped = min(int(qsl_np[-1]), num_tokens)
+            t2r_pin = getattr(self, "_t2r_pin_310p", None)
+            if t2r_pin is None or t2r_pin.shape[0] < num_tokens:
+                cap = max(int(self.token_to_req_buffer.shape[0]), num_tokens)
+                t2r_pin = torch.empty((cap,), dtype=torch.int32, device="cpu", pin_memory=True)
+                off_pin = torch.empty((cap,), dtype=torch.int64, device="cpu", pin_memory=True)
+                off_dev = torch.empty((cap,), dtype=torch.int64, device=self.logical_positions_buffer.device)
+                self._t2r_pin_310p = t2r_pin
+                self._off_pin_310p = off_pin
+                self._off_dev_310p = off_dev
+            else:
+                off_pin = self._off_pin_310p
+                off_dev = self._off_dev_310p
+
+            t2r_np = t2r_pin.numpy()[:num_tokens]
+            if num_mapped > 0:
+                q_lens = _np.diff(qsl_np)
+                req_ids = _np.arange(len(q_lens), dtype=_np.int32)
+                t2r_mapped = _np.repeat(req_ids, q_lens)[:num_mapped]
+                t2r_np[:num_mapped] = t2r_mapped
+                within_q = _np.arange(num_mapped, dtype=_np.int64) - _np.repeat(qsl_np[:-1], q_lens)[:num_mapped]
+                q_lens_tok = _np.repeat(q_lens.astype(_np.int64), q_lens)[:num_mapped]
+                off_pin.numpy()[:num_mapped] = within_q - q_lens_tok
+            if num_mapped < num_tokens:
+                t2r_np[num_mapped:] = -1
+
+            t2r.copy_(t2r_pin[:num_tokens], non_blocking=True)
+            if num_mapped > 0:
+                off_d = off_dev[:num_mapped]
+                off_d.copy_(off_pin[:num_mapped], non_blocking=True)
+                # Fast pure-device logical_positions = seq_lens[t2r] + (within_q - q_lens), zero sync!
+                lpos_m = common_attn_metadata.seq_lens.index_select(0, t2r[:num_mapped].to(torch.long)) + off_d
+                lpos[:num_mapped].copy_(lpos_m)
+            if num_mapped < num_tokens:
+                lpos[num_mapped:].fill_(-1)
+
+        return common_qsa_idx.QSAIndexerMetadata(
+            block_table=common_attn_metadata.block_table_tensor,
+            slot_mapping=common_attn_metadata.slot_mapping[:num_tokens],
+            seq_lens=common_attn_metadata.seq_lens,
+            query_start_loc=common_attn_metadata.query_start_loc,
+            token_to_req=t2r,
+            logical_positions=lpos,
+            visible_blocks=self.visible_blocks_buffer[:num_tokens],
+            k_work_metadata=self.k_work_metadata_buffer[:0],
+            num_actual_tokens=num_tokens,
+            num_decodes=num_decodes,
+            num_decode_tokens=num_decode_tokens,
+            num_prefills=num_prefills,
+            num_prefill_tokens=num_prefill_tokens,
+            max_query_len=common_attn_metadata.max_query_len,
+            decode_query_len=decode_query_len,
+            max_seq_len=common_attn_metadata.max_seq_len,
+            storage_block_size=self.storage_block_size,
+            compress_ratio=self.compress_ratio,
+        )
+
+    common_qsa_idx.QSAIndexerMetadataBuilder.build = _qsa_idx_build_310p
+    ascend_qsa.AscendQSAMetadataBuilder.prepare_step_metadata = lambda self, *a, **kw: None
 
 
 
@@ -954,12 +1200,65 @@ def _patch_ple_ops_310p() -> None:
                     residual[:num_reqs].copy_(ple_out)
                 else:
                     residual[:num_reqs].copy_(conv_out)
+        elif mode == "spec" and token_indices is None and num_accepted_tokens is not None and (
+            torch.npu.is_current_stream_capturing() or inputs.shape[0] >= state_indices.shape[0] * max(spec_query_len, 1)
+        ):
+            # Pure-device capture-safe speculative verify short conv with slot_off rollback
+            s_idx = state_indices.reshape(-1)
+            R = s_idx.shape[0]
+            q_len = max(int(spec_query_len), 1)
+            n_tok = R * q_len
+            valid = (s_idx != NULL_BLOCK_ID) & (s_idx >= 0)
+            safe_idx = torch.where(valid, s_idx, torch.zeros_like(s_idx)).to(torch.long)
+            st_rows = conv_state.index_select(0, safe_idx)
+            if not state_kc:
+                st_rows = st_rows.transpose(1, 2)  # [R, W_tot, C]
+            slot_off = (num_accepted_tokens.reshape(-1)[:R].to(torch.long) - 1).clamp(0, max(q_len - 1, 0))
+            ar_sl = torch.arange(state_len, dtype=torch.long, device=dev).view(1, state_len, 1)
+            w_idx = (slot_off.view(R, 1, 1) + ar_sl).clamp(0, max(st_rows.shape[1] - 1, 0)).expand(-1, -1, C)
+            st_old = torch.gather(st_rows, 1, w_idx).transpose(1, 2)  # [R, C, state_len]
+            st_old = torch.where(valid.view(R, 1, 1), st_old, torch.zeros_like(st_old))
+            x_cur = inputs[:n_tok].reshape(R, q_len, C).transpose(1, 2)  # [R, C, q_len]
+            seq = torch.cat([st_old, x_cur], dim=-1)  # [R, C, state_len + q_len]
+            c_val = F.conv1d(seq.float(), w, dilation=dilation, groups=C)  # [R, C, q_len]
+            conv_out = F.silu(c_val.transpose(1, 2).reshape(n_tok, C).to(dtype).float()).to(dtype)
+            tok_valid = valid.view(R, 1).expand(R, q_len).reshape(n_tok, 1)
+            conv_out = torch.where(tok_valid, conv_out, torch.zeros_like(conv_out))
+            state_width = state_len + q_len - 1
+            new_st = seq[:, :, 1 : 1 + state_width]  # [R, C, state_width]
+            scatter_idx = torch.where(valid, s_idx, torch.full_like(s_idx, -1))
+            w_dim = conv_state.shape[1 if state_kc else 2]
+            if w_dim == state_width:
+                if conv_state.stride(-1) == 1:
+                    new_st_dst = new_st.transpose(1, 2) if state_kc else new_st
+                    _strided_scatter_rows_310p(conv_state, scatter_idx, new_st_dst)
+                else:
+                    conv_state_cs = conv_state.transpose(-1, -2)
+                    new_st_dst = new_st if conv_state_cs.shape[1] == C else new_st.transpose(1, 2)
+                    _strided_scatter_rows_310p(conv_state_cs, scatter_idx, new_st_dst)
+            else:
+                existing = st_rows.clone()
+                existing[:, :state_width, :] = new_st.transpose(1, 2).to(existing.dtype)
+                if not state_kc:
+                    existing = existing.transpose(1, 2)
+                if conv_state.stride(-1) == 1:
+                    _strided_scatter_rows_310p(conv_state, scatter_idx, existing)
+                else:
+                    _strided_scatter_rows_310p(conv_state.transpose(-1, -2), scatter_idx, existing.transpose(-1, -2))
+            if outer_residual is not None:
+                ple_out = ((residual[:n_tok] + conv_out).to(dtype).float() + outer_residual[:n_tok].float()).to(dtype)
+                res_upd = torch.where(tok_valid, ple_out, residual[:n_tok])
+                residual[:n_tok].copy_(res_upd)
+            else:
+                res_upd = torch.where(tok_valid, conv_out, residual[:n_tok])
+                residual[:n_tok].copy_(res_upd)
         else:
-            # prefill / spec
+            # prefill / mixed spec
             qsl = query_start_loc.to("cpu").tolist()
             s_idx = state_indices.to("cpu").tolist()
             num_reqs = len(s_idx)
             h_init = has_initial_states.to("cpu").tolist() if has_initial_states is not None else [False] * num_reqs
+            n_acc = num_accepted_tokens.to("cpu").tolist() if (mode == "spec" and num_accepted_tokens is not None) else None
             t_map = token_indices.to("cpu").tolist() if token_indices is not None else None
             for r in range(num_reqs):
                 q_start = int(qsl[r])
@@ -974,11 +1273,30 @@ def _patch_ple_ops_310p() -> None:
                 else:
                     toks = None
                     x_req = inputs[q_start:q_end]
-                st = _read_st(slot, bool(h_init[r]))
+                if mode == "spec" and n_acc is not None:
+                    if slot == NULL_BLOCK_ID or slot < 0:
+                        st = torch.zeros((C, state_len), dtype=inputs.dtype, device=dev)
+                    else:
+                        slot_off = min(max(int(n_acc[r]) - 1, 0), max(spec_query_len - 1, 0))
+                        if state_kc:
+                            st = conv_state[slot, slot_off : slot_off + state_len, :].transpose(0, 1)
+                        else:
+                            st = conv_state[slot, :, slot_off : slot_off + state_len]
+                else:
+                    st = _read_st(slot, bool(h_init[r]))
                 seq = torch.cat([st, x_req.transpose(0, 1)], dim=-1)  # [C, state_len + q_len]
                 c_val = F.conv1d(seq.float().unsqueeze(0), w, dilation=dilation, groups=C)[0]  # [C, q_len]
                 conv_out = F.silu(c_val.transpose(0, 1).to(dtype).float()).to(dtype)  # [q_len, C]
-                _write_st(slot, seq[:, -state_len:])
+                if mode == "spec":
+                    w_len = state_len + q_len - 1
+                    st_out = seq[:, 1 : 1 + w_len]
+                    if slot != NULL_BLOCK_ID and slot >= 0:
+                        if state_kc:
+                            conv_state[slot, :w_len, :].copy_(st_out.transpose(0, 1).to(conv_state.dtype))
+                        else:
+                            conv_state[slot, :, :w_len].copy_(st_out.to(conv_state.dtype))
+                else:
+                    _write_st(slot, seq[:, -state_len:])
                 if toks is not None:
                     if outer_residual is not None:
                         res_s = residual.index_select(0, toks)
@@ -1155,6 +1473,40 @@ def _patch_sampler_310p() -> None:
             return orig_init_zero(self)
         NPUModelRunner310V2._init_kv_zero_meta = _init_zero_310p
 
+        import vllm_ascend._310p.worker.v2.model_runner as mr310_mod
+        orig_init_kv = NPUModelRunner310V2.initialize_kv_cache
+        orig_bt_cls = mr310_mod.Ascend310PBlockTables
+
+        def _init_kv_mamba_bt_310p(self, kv_cache_config, kv_cache_allocation_context=None):
+            from vllm.utils.math_utils import cdiv
+            from vllm.v1.kv_cache_interface import MambaSpec, UniformTypeKVCacheSpecs
+
+            def _bt_wrapper(*args, **kwargs):
+                max_blks = list(kwargs["max_num_blocks_per_group"]) if "max_num_blocks_per_group" in kwargs else list(args[3])
+                for gi, kv_cache_group in enumerate(kv_cache_config.kv_cache_groups):
+                    sp = kv_cache_group.kv_cache_spec
+                    if isinstance(sp, UniformTypeKVCacheSpecs):
+                        first_sub = next(iter(sp.kv_cache_specs.values()), None)
+                        if isinstance(first_sub, MambaSpec):
+                            if self.cache_config.enable_prefix_caching:
+                                m_blks = cdiv(self.max_model_len, first_sub.block_size)
+                            else:
+                                m_blks = 1
+                            max_blks[gi] = max(max_blks[gi], m_blks + getattr(first_sub, "num_speculative_blocks", 0))
+                if "max_num_blocks_per_group" in kwargs:
+                    kwargs["max_num_blocks_per_group"] = max_blks
+                else:
+                    args = (*args[:3], max_blks, *args[4:])
+                return orig_bt_cls(*args, **kwargs)
+
+            mr310_mod.Ascend310PBlockTables = _bt_wrapper
+            try:
+                return orig_init_kv(self, kv_cache_config, kv_cache_allocation_context)
+            finally:
+                mr310_mod.Ascend310PBlockTables = orig_bt_cls
+
+        NPUModelRunner310V2.initialize_kv_cache = _init_kv_mamba_bt_310p
+
     orig_cs = q4_ms.AscendQwen4ExpModelState.custom_sampler
     def _custom_sampler_and_kbs_310p(self, sampler):
         _wrap_adjust_kbs()
@@ -1256,16 +1608,61 @@ def _patch_sampler_310p() -> None:
     # Fill 310P MRoPE cos/sin slices + hoisted CPU PLE staging in prepare_inputs & prepare_dummy_inputs
     orig_prep_inputs = q4_ms.AscendQwen4ExpModelState.prepare_inputs
     def _prep_inputs_310p(self, input_batch, req_states):
+        uses_ple = getattr(self, "uses_ngram_embedding", False)
+        ids_cpu = None
+        qsl_cpu_pre = None
+        num_tokens = int(getattr(input_batch, "num_tokens_after_padding", input_batch.input_ids.shape[0]))
+        if uses_ple and num_tokens > 0 and getattr(input_batch, "input_ids_cpu", None) is not None:
+            num_reqs = int(input_batch.num_reqs)
+            is_pref_np = getattr(input_batch, "is_prefilling_np", None)
+            pure_prefill = (
+                bool(getattr(input_batch, "has_prefill", False))
+                and getattr(input_batch, "num_draft_tokens", 0) == 0
+                and is_pref_np is not None
+                and num_reqs > 0
+                and bool(is_pref_np[:num_reqs].all())
+            )
+            if pure_prefill:
+                ids_cpu = input_batch.input_ids_cpu[:num_tokens].to(torch.int64)
+            else:
+                # Decode/verify tokens live in device input_batch.input_ids (input_ids_cpu is zeroed on 310P).
+                ids_cpu = input_batch.input_ids[:num_tokens].to("cpu", dtype=torch.int64)
+            # Without speculative decoding, 310P MRv2 skips copying decoded tokens to all_token_ids.cpu;
+            # backfill the current decode input token into all_token_ids.cpu before _prepare_ngram_context reads it.
+            if (
+                not pure_prefill
+                and getattr(self.vllm_config, "speculative_config", None) is None
+                and num_reqs > 0
+                and hasattr(req_states, "all_token_ids")
+                and hasattr(req_states, "num_computed_tokens_cpu")
+                and getattr(input_batch, "query_start_loc_np", None) is not None
+            ):
+                qsl_np = input_batch.query_start_loc_np
+                idx_np = getattr(input_batch, "idx_mapping_np", None)
+                if idx_np is None:
+                    idx_np = input_batch.idx_mapping[:num_reqs].to("cpu").numpy()
+                all_cpu = req_states.all_token_ids.cpu
+                nct_cpu = req_states.num_computed_tokens_cpu
+                for b in range(num_reqs):
+                    if is_pref_np is not None and bool(is_pref_np[b]):
+                        continue
+                    r_idx = int(idx_np[b])
+                    start = int(qsl_np[b])
+                    end = int(qsl_np[b + 1])
+                    if r_idx >= 0 and end - start == 1 and start < num_tokens:
+                        pos_b = int(nct_cpu[r_idx])
+                        if 0 <= pos_b < all_cpu.shape[1]:
+                            all_cpu[r_idx, pos_b] = int(ids_cpu[start])
         out = orig_prep_inputs(self, input_batch, req_states)
         if getattr(self.model_config, "uses_mrope", False) and "positions" in out:
             from vllm_ascend._310p.ops.rotary_embedding import prepare_mrope_cos_sin_slices_from_runner
             prepare_mrope_cos_sin_slices_from_runner(self, out["positions"])
-        if getattr(self, "uses_ngram_embedding", False) and "ngram_context" in out:
-            num_tokens = int(getattr(input_batch, "num_tokens_after_padding", input_batch.input_ids.shape[0]))
-            if getattr(input_batch, "input_ids_cpu", None) is not None:
-                ids_cpu = input_batch.input_ids_cpu[:num_tokens].to(torch.int64)
-            else:
-                ids_cpu = input_batch.input_ids[:num_tokens].to("cpu", dtype=torch.int64)
+        if uses_ple and "ngram_context" in out:
+            if ids_cpu is None:
+                if getattr(input_batch, "input_ids_cpu", None) is not None and num_tokens == 0:
+                    ids_cpu = input_batch.input_ids_cpu[:0].to(torch.int64)
+                else:
+                    ids_cpu = input_batch.input_ids[:num_tokens].to("cpu", dtype=torch.int64)
             qsl_len = out["query_start_loc"].numel()
             if getattr(input_batch, "query_start_loc_np", None) is not None:
                 qsl_cpu = torch.from_numpy(input_batch.query_start_loc_np[:qsl_len]).to(torch.int64)
@@ -1355,21 +1752,60 @@ def _patch_sampler_310p() -> None:
 
     q4_ms.AscendQwen4ExpModelState._prepare_ngram_context = _prepare_ngram_context_310p
 
-    # Replace Triton scatter in MambaHybridModelState.postprocess_state on 310P
+    # E7-A: Skip unused CANN A2/A3 QSA GBSA/LIv2/Triton-RoPE metadata prep on 310P (~11.6 ms/step O(1) win).
+    from vllm_ascend.models.qwen4_exp import input_adapter as q4_adapter
+    q4_adapter.Qwen4ExpPreparedInputAdapter.prepare_attention_metadata = lambda self, *a, **kw: None
+    q4_adapter.Qwen4ExpPreparedInputAdapter.prepare_positions = lambda self, *a, **kw: None
+
+    # E7-B: Replace Triton scatter in MambaHybridModelState.postprocess_state with zero-sync 310P path.
+    orig_ms_add_request = q4_ms.AscendQwen4ExpModelState.add_request
+    def _add_request_310p(self, req_index, new_req_data):
+        pin_buf = getattr(self, "_accepted_tokens_pin_310p", None)
+        if pin_buf is not None and 0 <= int(req_index) < pin_buf.shape[0]:
+            pin_buf.numpy()[int(req_index)] = 1
+        return orig_ms_add_request(self, req_index, new_req_data)
+    q4_ms.AscendQwen4ExpModelState.add_request = _add_request_310p
+
     def _postprocess_state_310p(self, idx_mapping, num_sampled, num_computed_tokens=None):
         num_reqs = idx_mapping.shape[0]
-        if num_reqs:
-            dev = self.num_accepted_tokens_gpu.device
-            dtype = self.num_accepted_tokens_gpu.dtype
-            idx = idx_mapping.to(device=dev, dtype=torch.long)
-            valid = idx >= 0
-            if bool(valid.any()):
-                v_idx = idx[valid]
+        if num_reqs == 0:
+            return
+        # On K=0 (non-speculative), num_accepted_tokens_gpu is permanently all-1s; skip all work & syncs.
+        if getattr(self.vllm_config, "speculative_config", None) is None and (
+            isinstance(num_sampled, int) or num_sampled.device.type == "cpu"
+        ):
+            return
+        dev = self.num_accepted_tokens_gpu.device
+        dtype = self.num_accepted_tokens_gpu.dtype
+        max_reqs = int(self.num_accepted_tokens_gpu.shape[0])
+        if idx_mapping.device.type == "cpu" and (isinstance(num_sampled, int) or num_sampled.device.type == "cpu"):
+            import numpy as _np
+            pin_buf = getattr(self, "_accepted_tokens_pin_310p", None)
+            if pin_buf is None or pin_buf.shape[0] < max_reqs:
+                pin_buf = torch.ones((max_reqs,), dtype=dtype, device="cpu", pin_memory=True)
+                self._accepted_tokens_pin_310p = pin_buf
+            pin_np = pin_buf.numpy()
+            idx_np = idx_mapping.numpy()
+            valid = (idx_np >= 0) & (idx_np < max_reqs)
+            if valid.any():
                 if isinstance(num_sampled, int):
-                    vals = torch.full((v_idx.shape[0],), max(num_sampled, 1), dtype=dtype, device=dev)
+                    pin_np[idx_np[valid]] = max(num_sampled, 1)
                 else:
-                    vals = num_sampled.to(device=dev, dtype=dtype)[valid].clamp(min=1)
-                self.num_accepted_tokens_gpu.index_copy_(0, v_idx, vals)
+                    samp_np = _np.maximum(num_sampled.numpy(), 1)
+                    pin_np[idx_np[valid]] = samp_np[valid]
+                self.num_accepted_tokens_gpu.copy_(pin_buf[:max_reqs], non_blocking=True)
+            return
+        # Device-tensor fallback without D2H syncs or nonzero
+        idx = idx_mapping.to(device=dev, dtype=torch.long)
+        if isinstance(num_sampled, int):
+            vals = torch.full((num_reqs,), max(num_sampled, 1), dtype=dtype, device=dev)
+        else:
+            vals = num_sampled.to(device=dev, dtype=dtype).clamp(min=1)
+        slots = torch.arange(max_reqs, dtype=torch.long, device=dev).unsqueeze(0)
+        match = slots == idx.unsqueeze(1)
+        any_match = match.any(dim=0)
+        matched_vals = (match.to(dtype) * vals.unsqueeze(1)).sum(dim=0)
+        self.num_accepted_tokens_gpu.copy_(torch.where(any_match, matched_vals, self.num_accepted_tokens_gpu))
 
     q4_ms.AscendQwen4ExpModelState.postprocess_state = _postprocess_state_310p
 
@@ -1796,6 +2232,214 @@ def _strided_scatter_rows_310p(
         dst.index_copy_(0, slot_idx[valid].to(torch.long), src[valid].to(dst.dtype))
 
 
+
+
+class _SelectiveW8A8DynamicMethod310p:
+    """Dedicated per-module W8A8_DYNAMIC method for large 310P dense projections."""
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        # Weights are already quantized & cast to FRACTAL_NZ transpose at load time.
+        return None
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        orig_shape = x.shape
+        x_2d = x.reshape(-1, orig_shape[-1])
+        qx, ps = torch_npu.npu_dynamic_quant(x_2d)
+        if ps.dim() == 2:
+            qx = qx.squeeze(1)
+            ps = ps.squeeze(1)
+        out = torch_npu.npu_quant_matmul(
+            qx,
+            layer.weight.data,
+            layer._w8_scale,
+            pertoken_scale=ps,
+            bias=None,
+            output_dtype=x.dtype,
+        )
+        if bias is not None:
+            out = out + bias
+        if len(orig_shape) != 2:
+            out = out.reshape(*orig_shape[:-1], out.shape[-1])
+        return out
+
+
+def _quantize_module_w8a8_310p(mod: torch.nn.Module) -> int:
+    w = getattr(mod, "weight", None)
+    if (
+        w is None
+        or w.device.type != "npu"
+        or w.dtype != torch.float16
+        or w.ndim != 2
+        or w.shape[0] < 4096
+        or w.shape[1] < 2048
+        or w.shape[0] % 16 != 0
+        or w.shape[1] % 16 != 0
+    ):
+        return 0
+    w_nd = w.data.contiguous()
+    w_scale = (w_nd.float().abs().amax(dim=1) / 127.0).clamp(min=1e-8).contiguous()
+    w_int8 = torch.round(w_nd.float() / w_scale.unsqueeze(1)).clamp(-127, 127).to(torch.int8).contiguous()
+    w_int8_nz_t = torch_npu.npu_format_cast(w_int8, 29).transpose(0, 1)
+    freed_bytes = (w_nd.numel() * 2) - (w_int8.numel() + w_scale.numel() * 4)
+    mod.register_buffer("_w8_scale", w_scale, persistent=False)
+    mod.weight.data = w_int8_nz_t
+    if hasattr(mod, "weight_nz"):
+        delattr(mod, "weight_nz")
+    mod.quant_method = _SelectiveW8A8DynamicMethod310p()
+    del w_nd, w_int8
+    return max(freed_bytes, 0)
+
+
+def _quantize_selective_dense_w8a8_310p(root: torch.nn.Module) -> None:
+    """Apply symmetric per-channel W8A8_DYNAMIC strictly to large dense projections."""
+    targets: list[tuple[str, torch.nn.Module]] = []
+    lm_head = getattr(root, "lm_head", None)
+    if lm_head is not None:
+        targets.append(("lm_head", lm_head))
+    model_obj = getattr(root, "model", root)
+    for layer in getattr(model_obj, "layers", ()):
+        lin = getattr(layer, "linear_attn", None)
+        if lin is not None:
+            for attr, child in lin.named_children():
+                if attr.startswith("in_proj") and "ba" not in attr:
+                    targets.append((attr, child))
+        sa = getattr(layer, "self_attn", None)
+        if sa is not None:
+            for attr in ("qkv_proj", "q_proj"):
+                child = getattr(sa, attr, None)
+                if child is not None:
+                    targets.append((attr, child))
+
+    n_mod = 0
+    freed_bytes = 0
+    shapes_seen: dict[tuple[int, int], int] = {}
+    for _, mod in targets:
+        w = getattr(mod, "weight", None)
+        orig_sh = (int(w.shape[0]), int(w.shape[1])) if w is not None and w.ndim == 2 else None
+        fb = _quantize_module_w8a8_310p(mod)
+        if fb > 0:
+            n_mod += 1
+            freed_bytes += fb
+            if orig_sh is not None:
+                shapes_seen[orig_sh] = shapes_seen.get(orig_sh, 0) + 1
+    if n_mod > 0:
+        torch.npu.empty_cache()
+        is_rank0 = True
+        try:
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                is_rank0 = torch.distributed.get_rank() == 0
+        except Exception:
+            pass
+        if is_rank0:
+            print(
+                f"[qwen4_310p] W8A8_DYNAMIC dense quant active: N_modules={n_mod}, "
+                f"freed_MB={freed_bytes / (1024 ** 2):.2f}, shapes={dict(sorted(shapes_seen.items()))}",
+                flush=True,
+            )
+
+
+def _patch_mtp_310p() -> None:
+    """Fix 310P MTP draft VllmConfig creation (clear parent engram_config)."""
+    from vllm_ascend.utils import get_ascend_device_type, AscendDeviceType
+    if get_ascend_device_type() != AscendDeviceType._310P:
+        return
+    import copy as _copy
+    from vllm.config import replace as _vllm_replace
+    from vllm_ascend._310p.worker.v2.spec_decode.mtp_speculator import AscendMTPSpeculator310
+    from vllm_ascend.worker.v2.spec_decode.mtp import get_mtp_draft_parallel_config
+
+    def _create_draft_vllm_config_310p(self):
+        draft_model_config = self.speculative_config.draft_model_config
+        model_config_for_vllm = draft_model_config
+        if not isinstance(getattr(draft_model_config, "hf_overrides", None), dict):
+            model_config_for_vllm = _copy.copy(draft_model_config)
+            model_config_for_vllm.hf_overrides = {}
+        parallel_config = get_mtp_draft_parallel_config(self.vllm_config)
+        return _vllm_replace(
+            self.vllm_config,
+            model_config=model_config_for_vllm,
+            parallel_config=parallel_config,
+            quant_config=self.vllm_config.quant_config,
+            engram_config=None,
+        )
+
+    AscendMTPSpeculator310._create_draft_vllm_config = _create_draft_vllm_config_310p
+
+    # Fix K>1 draft-decode ACLGraph metadata copy for QSA (.block_table instead of .block_tables)
+    from vllm_ascend._310p.worker.v2.spec_decode.aclgraph import (
+        AutoRegressiveAclGraphManager310,
+        CudaGraphManager as _AR_CudaGraphManager,
+    )
+
+    orig_ar_run_fullgraph = AutoRegressiveAclGraphManager310.run_fullgraph
+
+    def _ar_run_fullgraph_310p(self, desc):
+        if self.is_draft_model_prefill:
+            return orig_ar_run_fullgraph(self, desc)
+        ms = self.speculator.model_state
+        runtime_seq_lens = self.speculator.input_buffers.seq_lens
+        refresh = getattr(ms, "_refresh_capture_seq_lens", None)
+        if callable(refresh):
+            refresh(runtime_seq_lens)
+        pending_attn = getattr(self.speculator, "_pending_draft_attn_metadata", None)
+        if pending_attn is not None:
+            capture_attn = self._decode_capture_attn_metadata[desc]
+            if capture_attn is not None:
+                for layer_name, captured in capture_attn.items():
+                    runtime = pending_attn[layer_name]
+                    if captured is None or runtime is None:
+                        continue
+                    cap_sl = getattr(captured, "seq_lens", None)
+                    rt_sl = getattr(runtime, "seq_lens", None)
+                    if cap_sl is not None and rt_sl is not None and cap_sl.data_ptr() != rt_sl.data_ptr():
+                        cap_sl.copy_(rt_sl, non_blocking=True)
+                    for bt_attr in ("block_tables", "block_table", "logical_positions", "token_to_req", "slot_mapping"):
+                        cap_t = getattr(captured, bt_attr, None)
+                        rt_t = getattr(runtime, bt_attr, None)
+                        if (
+                            isinstance(cap_t, torch.Tensor)
+                            and isinstance(rt_t, torch.Tensor)
+                            and cap_t.shape == rt_t.shape
+                            and cap_t.data_ptr() != rt_t.data_ptr()
+                        ):
+                            cap_t.copy_(rt_t, non_blocking=True)
+            ms.attn_metadata = pending_attn
+        _AR_CudaGraphManager.run_fullgraph(self, desc)
+        return self._decode_step_draft_tokens, self._decode_step_hidden_states
+
+    AutoRegressiveAclGraphManager310.run_fullgraph = _ar_run_fullgraph_310p
+
+    # Fix 310P aclnnInplaceIndexFill missing DT_INT64 inside PleShortConvAttentionMetadataBuilder.build (mixed/padded spec batches)
+    from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionMetadataBuilder
+
+    orig_ple_build = PleShortConvAttentionMetadataBuilder.build
+
+    def _ple_build_310p_safe(self, *args, **kwargs):
+        orig_index_fill = torch.Tensor.index_fill_
+
+        def _safe_index_fill(tensor_self, dim, index, value):
+            if tensor_self.device.type == "npu" and tensor_self.dtype == torch.int64 and dim == 0:
+                if index.numel() == 0:
+                    return tensor_self
+                idx = index.to(dtype=torch.long, device=tensor_self.device)
+                vals = torch.full((idx.shape[0],), value, dtype=tensor_self.dtype, device=tensor_self.device)
+                return tensor_self.index_copy_(0, idx, vals)
+            return orig_index_fill(tensor_self, dim, index, value)
+
+        torch.Tensor.index_fill_ = _safe_index_fill
+        try:
+            return orig_ple_build(self, *args, **kwargs)
+        finally:
+            torch.Tensor.index_fill_ = orig_index_fill
+
+    PleShortConvAttentionMetadataBuilder.build = _ple_build_310p_safe
+
+
 def apply_patch() -> None:
     global _PATCHED
     if _PATCHED:
@@ -1809,3 +2453,4 @@ def apply_patch() -> None:
     _patch_hc_310p()
     _patch_sampler_310p()
     _patch_gdn_310p()
+    _patch_mtp_310p()
