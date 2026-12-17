@@ -12,6 +12,7 @@ This directory contains the Ascend Atlas 310P3 (`AscendDeviceType._310P`) runtim
   - Replaces A3/A5 Triton & `aclnnTextGatedResidual` ops (HC, PLE, QSA, Sampler) with 310P-compatible ops, zero-sync `O(n)` `npu_scatter_nd_update_` / `backing_2d.index_select` for strided KV & GDN pools, exception-free `AscendRotaryEmbedding310` forward, bypassed A2/A3 `QSAIndexerMetadataBuilder` / `Qwen4ExpPreparedInputAdapter` overhead, zero-transpose `Hkv=1` (`TP=2`) & per-head BMM QSA decode, and capture-safe `ACLGraph` `FULL_DECODE_ONLY` paths (including hoisted CPU PLE staging + ETP `all_reduce`).
 - `sitecustomize.py` — Auto-applies `qwen4_310p_patch.apply_patch()` in parent & worker processes when `QWEN4_310P_W4A8_PATCH=1` and `PYTHONPATH` includes this directory.
 - `smoke_vllm_offline.py` — Single-card (`npu:0`) 40-layer offline `vllm.LLM` smoke test.
+- `start_serve_tp2_pareto.sh` — Self-contained `TP=2 + MTP K=1 + W8A8_DYNAMIC + ACLGraph [2, 8]` OpenAI `vllm serve` launcher (includes `--trust-remote-code` for native Qwen4 chat rendering and `--compilation-config '{"mode": 0, ...}'`).
 - `scripts/`:
   - `convert_qwen4_w4a8.py` — Full 40-layer Qwen4-35B-A3B W4A8 checkpoint + sidecar converter (pass `--include-mtp --keep-aux` when including `mtp.layers.0` weights).
   - `smoke_verify_qwen4_w4a8_310p.py` — Single-layer 310P W4A8 operator accuracy/speed smoke test.
@@ -47,6 +48,19 @@ Set `VLLM_ENABLE_V1_MULTIPROCESSING=1`, `ASCEND_RT_VISIBLE_DEVICES=0,1`, `tensor
 - **Max 1-stream (`MTP K=3`)**: `speculative_config={"method": "mtp", "num_speculative_tokens": 3}`, `cudagraph_capture_sizes=[1, 4]` (optimizes `B=1 -> 4` verify; `Batch=4` falls back to eager).
 - **Driver event limit note (`TP=2`)**: Each 40-layer `TP=2` graph captures ~81 HCCL `all_reduce` collectives; on Atlas 310P3, 3+ captured graphs (`[1, 4, 8]` / `[1, 2, 4, 8]`) exhaust driver event / IPC notify resources (`ErrCode=207007`). Keep `cudagraph_capture_sizes` to 2 sizes on `TP=2`.
 
+### 3. Online OpenAI Serving (`vllm serve`, `TP=2` Pareto)
+
+Launch the persistent OpenAI-compatible HTTP service (`/v1/completions` and `/v1/chat/completions`) via `tools/qwen4_310p/start_serve_tp2_pareto.sh`:
+
+```bash
+bash tools/qwen4_310p/start_serve_tp2_pareto.sh
+```
+
+Key CLI flags on `vllm==0.34.0`:
+- `--compilation-config '{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [2, 8]}'` (`"mode": 0` disables TorchDynamo `VLLM_COMPILE` while keeping `ACLGraph` active).
+- `--trust-remote-code` (required so `Qwen4Tokenizer` loads `tokenization_qwen4.py` for `/v1/chat/completions` native chat rendering).
+- `--speculative-config '{"method": "mtp", "num_speculative_tokens": 1}'`, `--language-model-only`, `--no-enable-prefix-caching`, `--max-num-seqs 8`, `--max-num-batched-tokens 2048`, `--gpu-memory-utilization 0.85`.
+
 ### MTP Checkpoint Preparation
 
 To add quantized `mtp.layers.0` weights without re-converting all 40 main layers:
@@ -67,6 +81,19 @@ To add quantized `mtp.layers.0` weights without re-converting all 40 main layers
 | **E7 (`TP=1`, `MTP K=3` `[1,2,3,4,8,16]`)** | **`29.946` / `29.652 tok/s`** (**10.15×**) | **`32.102 tok/s`** (**10.88×**) | **`52.283 tok/s`** (**4.88×**) | `25,778 MB` alloc | `17,944` |
 | **E7 (`TP=2`, `MTP K=1` `[2,8]`, Pareto)** | **`32.938` / `32.663 tok/s`** (**11.17×**) | `31.637 tok/s` | **`57.668 tok/s`** (**5.39×**) | `17,929 MB` worker / chip | **`96,413`** |
 | **E7 (`TP=2`, `MTP K=3` `[1,4]`, Max 1-stream)** | **`40.952` / `42.580 tok/s`** (**14.43×**) | **`45.158 tok/s`** (**15.31×**) | `23.345 tok/s` (eager B=4) | `19,607 / 18,958 MB` `npu-smi` | `59,489` |
+
+### Online HTTP Streaming Concurrency (`vllm serve`, `TP=2` Pareto, `max_tokens=128`)
+
+Measured via isolated `asyncio` + `aiohttp` SSE client against `/v1/chat/completions` (`temperature=0.0`, `stream=True`):
+
+| Concurrency | Waves × Size | `ok / total` | TTFT med / p90 (ms) | TPOT (per-tok ITL) med / p90 (ms) | Per-req Decode / E2E | Aggregate Output | MTP Accepted (`%`) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`c = 1`** (`ACLGraph size=2`) | `4 × 1` | `4 / 4` | `545.6 / 557.2` | `30.9 / 32.1` | `32.39 / 28.60 tok/s` | `28.57 tok/s` | `232 / 279` (`83.2%`) |
+| **`c = 2`** (Eager) | `2 × 2` | `4 / 4` | `873.3 / 1249.9` | `45.4 / 48.8` | `22.11 / 19.16 tok/s` | `38.12 tok/s` | `233 / 278` (`83.8%`) |
+| **`c = 4`** (`ACLGraph size=8`) | `3 × 4` | `12 / 12` | `1062.2 / 1399.0` | `44.2 / 49.3` | `22.65 / 18.89 tok/s` | **`74.08 tok/s`** | `692 / 839` (`82.5%`) |
+| **`c = 8`** (Saturation / Eager) | `2 × 8` | **`16 / 16`** | `1214.5 / 1747.7` | `218.6 / 223.0` | `4.57 / 4.34 tok/s` | `34.68 tok/s` | `917 / 1121` (`81.8%`) |
+
+Peak `npu-smi` HBM during `c=4`/`c=8`: `19,662 / 44,278 MB` (Chip 0, `79-80°C`), `19,015 / 43,693 MB` (Chip 1, `79°C`), `96,413` KV cache tokens.
 
 ## Rollback
 

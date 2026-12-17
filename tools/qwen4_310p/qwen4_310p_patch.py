@@ -1836,28 +1836,32 @@ def _patch_sampler_310p() -> None:
             if offsets is not None:
                 return self.forward_native(positions, query, key, offsets)
             return self.forward_native(positions, query, key)
-        cos, sin = get_cos_and_sin_slice()
-        if cos is not None and sin is not None and cos.shape[1] >= query.shape[0]:
-            return orig_rope_fwd(self, positions, query, key, offsets, is_neox_style_override, out_dtype)
-        # Exception-free 310P path when global cos/sin slices are uninitialized (e.g. VL/QSA partial RoPE)
         if self.cos_sin_cache.device != query.device:
             self.cos_sin_cache = self.cos_sin_cache.to(query.device)
         if self.cos_sin_cache.dtype != query.dtype:
             self.cos_sin_cache = self.cos_sin_cache.to(query.dtype)
+        num_tokens = query.shape[0]
+        safe_pos = positions
+        if positions.ndim == 1 and int(self.cos_sin_cache.shape[0]) > 0:
+            pos = positions[:num_tokens] if positions.shape[0] > num_tokens else positions
+            safe_pos = pos.clamp(0, int(self.cos_sin_cache.shape[0]) - 1).contiguous()
+        cos, sin = get_cos_and_sin_slice()
+        if cos is not None and sin is not None and cos.shape[1] >= query.shape[0]:
+            return orig_rope_fwd(self, safe_pos, query, key, offsets, is_neox_style_override, out_dtype)
+        # Exception-free 310P path when global cos/sin slices are uninitialized (e.g. VL/QSA partial RoPE)
         is_neox = self.is_neox_style if is_neox_style_override is None else is_neox_style_override
         if (
-            positions.ndim == 1
+            safe_pos.ndim == 1
             and query.dtype in (torch.float16, torch.bfloat16)
             and self.cos_sin_cache.shape[-1] == self.rotary_dim
         ):
-            num_tokens = query.shape[0]
             if self.rotary_dim < self.head_size:
                 qs, ks = query.shape, key.shape
                 qv = query.view(num_tokens, -1, self.head_size)
                 kv = key.view(num_tokens, -1, self.head_size)
                 qr = qv[..., : self.rotary_dim].contiguous().view(num_tokens, -1)
                 kr = kv[..., : self.rotary_dim].contiguous().view(num_tokens, -1)
-                torch_npu._npu_rotary_embedding(positions, qr, kr, self.rotary_dim, self.cos_sin_cache, is_neox)
+                torch_npu._npu_rotary_embedding(safe_pos, qr, kr, self.rotary_dim, self.cos_sin_cache, is_neox)
                 q_out = torch.cat((qr.view(num_tokens, -1, self.rotary_dim), qv[..., self.rotary_dim :]), dim=-1).reshape(qs)
                 k_out = torch.cat((kr.view(num_tokens, -1, self.rotary_dim), kv[..., self.rotary_dim :]), dim=-1).reshape(ks)
                 return q_out, k_out
@@ -1865,9 +1869,9 @@ def _patch_sampler_310p() -> None:
                 qs, ks = query.shape, key.shape
                 qr = query.contiguous().view(num_tokens, -1)
                 kr = key.contiguous().view(num_tokens, -1)
-                torch_npu._npu_rotary_embedding(positions, qr, kr, self.head_size, self.cos_sin_cache, is_neox)
+                torch_npu._npu_rotary_embedding(safe_pos, qr, kr, self.head_size, self.cos_sin_cache, is_neox)
                 return qr.view(qs), kr.view(ks)
-        return self.forward_native(positions, query, key)
+        return self.forward_native(safe_pos, query, key)
 
     rope310.AscendRotaryEmbedding310.forward_oot = _rope_fwd_safe
 
@@ -2438,6 +2442,50 @@ def _patch_mtp_310p() -> None:
             torch.Tensor.index_fill_ = orig_index_fill
 
     PleShortConvAttentionMetadataBuilder.build = _ple_build_310p_safe
+
+    # Prevent rejected-slot stale/corrupted old_pos propagation in MTP draft prefill positions
+    from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import speculator as _ar_speculator
+    from vllm_ascend._310p.worker.v2 import spec_utils as _spec_utils_310
+
+    orig_prepare_prefill_310 = _spec_utils_310.prepare_prefill_inputs_cpu
+
+    def _prepare_prefill_inputs_310p_safe(
+        last_token_indices,
+        current_draft_step,
+        input_buffers,
+        input_batch,
+        num_sampled,
+        num_rejected,
+        last_sampled,
+        next_prefill_tokens,
+        max_num_reqs,
+    ):
+        out = orig_prepare_prefill_310(
+            last_token_indices,
+            current_draft_step,
+            input_buffers,
+            input_batch,
+            num_sampled,
+            num_rejected,
+            last_sampled,
+            next_prefill_tokens,
+            max_num_reqs,
+        )
+        n = int(input_batch.num_reqs)
+        num_tokens = int(input_batch.query_start_loc_np[n]) if n > 0 else 0
+        if num_tokens > 0:
+            pos_buf = input_buffers.positions
+            src_pos = input_batch.positions[:num_tokens].to(dtype=pos_buf.dtype)
+            offs = _spec_utils_310.cached_offsets(
+                pos_buf.device,
+                max(pos_buf.numel(), num_tokens),
+            )
+            _spec_utils_310.copy_prefix_310p(pos_buf, src_pos, offs)
+        return out
+
+    _spec_utils_310.prepare_prefill_inputs_cpu = _prepare_prefill_inputs_310p_safe
+    if getattr(_ar_speculator, "prepare_prefill_inputs", None) is orig_prepare_prefill_310:
+        _ar_speculator.prepare_prefill_inputs = _prepare_prefill_inputs_310p_safe
 
 
 def apply_patch() -> None:
